@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dithr study review</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Doto:wght@700;900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#1f1f1f;--panel:#262626;--line:#3a3a3a;--text:#ececec;--muted:#9a9a9a;--keep:#b9f76b;--merge:#8fe3ff;--cut:#ff6b6b;--unsure:#ffd958}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,sans-serif}
+a{color:inherit}button,select,textarea{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:4px}
+button{padding:6px 10px;cursor:pointer}button:hover{border-color:#777}button[aria-pressed=true]{color:#111;font-weight:600}
+h1,h2{font-family:Doto,ui-monospace,monospace;font-weight:900;letter-spacing:.02em;margin:0}
+header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:12px 20px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center}
+header h1{font-size:24px}.grow{flex:1}.muted{color:var(--muted)}.small{font-size:12px}
+.progress{font-variant-numeric:tabular-nums}
+main{padding:20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:6px;overflow:hidden;text-decoration:none;display:block;position:relative}
+.card img{display:block;width:100%;aspect-ratio:3/2;object-fit:cover;image-rendering:pixelated}
+.card .meta{padding:8px 10px}.card .num{color:var(--muted);font-variant-numeric:tabular-nums}
+.badge{position:absolute;top:8px;right:8px;padding:2px 8px;border-radius:3px;color:#111;font-weight:700;font-size:12px;text-transform:uppercase}
+.flags{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}.flag{font-size:11px;padding:1px 6px;border:1px solid var(--line);border-radius:10px;color:#ffcf8a}
+.keep{background:var(--keep)}.merge{background:var(--merge)}.cut{background:var(--cut)}.unsure{background:var(--unsure)}
+.group-title{margin:28px 0 10px;font-size:20px}
+.detail{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:24px;align-items:start}
+@media(max-width:1000px){.detail{grid-template-columns:1fr}}
+.detail h2{font-size:42px;line-height:1}
+video{width:100%;display:block;image-rendering:pixelated;background:#000;border-radius:4px}
+.stills{display:grid;grid-template-columns:150px repeat(3,minmax(0,1fr));gap:6px;align-items:center;margin-top:18px}
+.stills img{width:100%;display:block;image-rendering:pixelated;cursor:zoom-in;border-radius:2px}
+.swatches{display:flex;gap:2px;margin-top:4px}.swatches i{width:16px;height:16px;border-radius:2px;display:block;border:1px solid #0005}
+.rowlabel{font-size:12px}.rowlabel.extra{color:var(--merge)}
+.side{position:sticky;top:76px;display:flex;flex-direction:column;gap:14px}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:14px}
+.box h3{margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.decide{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+textarea{width:100%;min-height:90px;padding:8px;resize:vertical}select{padding:5px;width:100%}
+.scales{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
+.thumb{width:120px;image-rendering:auto}
+.crop{width:100%;aspect-ratio:3/2;background-repeat:no-repeat;background-size:400%;background-position:50% 50%;image-rendering:pixelated;border-radius:2px}
+.neighbors a{display:grid;grid-template-columns:72px 1fr auto;gap:8px;align-items:center;text-decoration:none;margin-bottom:6px}
+.neighbors img{width:72px;aspect-ratio:3/2;object-fit:cover;image-rendering:pixelated;border-radius:2px}
+.lightbox{position:fixed;inset:0;background:#000e;display:none;align-items:center;justify-content:center;z-index:10;cursor:zoom-out}
+.lightbox.open{display:flex}.lightbox img{max-width:96vw;max-height:96vh;image-rendering:pixelated}
+kbd{font-size:11px;border:1px solid var(--line);border-radius:3px;padding:0 4px;color:var(--muted)}
+svg.spark{width:100%;height:46px;display:block}
+.nav{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="#" style="text-decoration:none">dithr review</a></h1>
+  <span class="progress muted" id="progress"></span>
+  <span class="grow"></span>
+  <label class="small muted">Group <select id="fGroup" style="width:auto"></select></label>
+  <label class="small muted">Decision <select id="fDecision" style="width:auto"><option value="">All</option><option value="none">Undecided</option><option>keep</option><option>merge</option><option>cut</option><option>unsure</option></select></label>
+  <label class="small muted">Hint <select id="fFlag" style="width:auto"><option value="">All</option></select></label>
+  <button id="export">Export decisions</button>
+  <label><button id="importBtn" type="button">Import</button><input id="import" type="file" accept="application/json" hidden></label>
+</header>
+<main id="main"></main>
+<div class="lightbox" id="lightbox"><img alt=""></div>
+<script>
+const DATA = /*DATA*/null;
+const KEY = 'dithr-review-v1';
+const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
+let decisions = load();
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(decisions)); } catch {} };
+const studies = DATA.studies;
+const byId = Object.fromEntries(studies.map(s => [s.id, s]));
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const still = (s, row = 'own', t = 0) => `${s.id}/stills/${row}-t${t}.png`;
+const groups = [...new Set(studies.map(s => s.group))];
+const flagNames = [...new Set(studies.flatMap(s => s.flags.map(f => f[0])))];
+document.querySelector('#fGroup').innerHTML = '<option value="">All</option>' + groups.map(g => `<option>${esc(g)}</option>`).join('');
+document.querySelector('#fFlag').innerHTML += flagNames.map(f => `<option>${esc(f)}</option>`).join('');
+for (const id of ['fGroup', 'fDecision', 'fFlag']) document.getElementById(id).onchange = render;
+
+function progress() {
+  const counts = { keep: 0, merge: 0, cut: 0, unsure: 0 };
+  for (const s of studies) { const d = decisions[s.id]?.decision; if (d) counts[d]++; }
+  const done = counts.keep + counts.merge + counts.cut + counts.unsure;
+  document.querySelector('#progress').textContent = `${done}/${studies.length} reviewed · keep ${counts.keep} · merge ${counts.merge} · cut ${counts.cut} · unsure ${counts.unsure}`;
+}
+function badge(s) { const d = decisions[s.id]?.decision; return d ? `<span class="badge ${d}">${d}</span>` : ''; }
+function flags(s) { return s.flags.length ? `<div class="flags">${s.flags.map(f => `<span class="flag" title="${esc(f[1])}">${esc(f[0])}</span>`).join('')}</div>` : ''; }
+
+function overview() {
+  const g = fGroup.value, d = fDecision.value, f = fFlag.value;
+  const list = studies.filter(s => (!g || s.group === g) && (!d || (d === 'none' ? !decisions[s.id]?.decision : decisions[s.id]?.decision === d)) && (!f || s.flags.some(x => x[0] === f)));
+  const intro = `<p class="muted small" style="max-width:820px">Each study is rendered with its own palette and five fixed reference palettes (${DATA.config.references.map(r => esc(r.name)).join(', ')}) at its start time, +12 s and +90 s, plus a ${DATA.config.seconds}-second clip. Three-color studies also get two five-color rows. Hints and look-alike suggestions come from pixel statistics; they are prompts for review, not verdicts. Renderer: ${esc(DATA.config.environment?.backend)} on ${esc(DATA.config.environment?.adapter)}. Decisions are stored in this browser; use <b>Export decisions</b> to save them. Keys on a study page: <kbd>K</kbd> keep <kbd>M</kbd> merge <kbd>C</kbd> cut <kbd>U</kbd> unsure <kbd>←</kbd><kbd>→</kbd> navigate <kbd>Esc</kbd> back.</p>`;
+  return intro + groups.filter(x => list.some(s => s.group === x)).map(x => `<h2 class="group-title">${esc(x)}</h2><div class="grid">${list.filter(s => s.group === x).map(s => `
+    <a class="card" href="#${s.id}">${badge(s)}<img loading="lazy" src="${still(s)}" alt=""><div class="meta"><span class="num">${String(s.number).padStart(2, '0')}</span> <b>${esc(s.name)}</b><div class="small muted">${esc(s.subtitle)}</div>${flags(s)}</div></a>`).join('')}</div>`).join('');
+}
+
+function spark(series) {
+  const max = Math.max(.05, ...series), w = 300, h = 46;
+  const pts = series.map((v, i) => `${(i / Math.max(1, series.length - 1) * w).toFixed(1)},${(h - v / max * (h - 4) - 2).toFixed(1)}`).join(' ');
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-label="Frame-to-frame change over the clip"><polyline fill="none" stroke="#b9f76b" stroke-width="1.5" points="${pts}"/></svg><div class="small muted">Frame-to-frame change · median ${(DATA_pct(seriesMedian(series)))} · scale max ${DATA_pct(max)}</div>`;
+}
+const seriesMedian = a => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)] ?? 0;
+const DATA_pct = v => `${(v * 100).toFixed(1)}%`;
+
+function detail(s) {
+  const i = studies.indexOf(s), prev = studies[i - 1], next = studies[i + 1];
+  const d = decisions[s.id] || {};
+  const rows = s.rows.map(r => `<div class="rowlabel ${r.extra ? 'extra' : ''}">${esc(r.name || r.id)}${r.extra ? '<br><span class="small">5-color comparison</span>' : ''}<div class="swatches">${r.colors.map(c => `<i style="background:${c}" title="${c}"></i>`).join('')}</div></div>` +
+    r.frames.map(f => `<img loading="lazy" src="${still(s, r.id, f.offset)}" alt="${esc(r.id)} at +${f.offset}s" title="+${f.offset}s · coverage ${f.coverage.map(DATA_pct).join(' / ')}">`).join('')).join('');
+  const options = studies.filter(x => x !== s).map(x => `<option value="${x.id}" ${d.into === x.id ? 'selected' : ''}>${String(x.number).padStart(2, '0')} ${esc(x.name)}</option>`).join('');
+  return `<div class="nav">${prev ? `<a href="#${prev.id}">← ${esc(prev.name)}</a>` : ''}<span class="grow"></span><a href="#">All studies</a><span class="grow"></span>${next ? `<a href="#${next.id}">${esc(next.name)} →</a>` : ''}</div>
+  <div class="detail"><section>
+    <div class="muted">${String(s.number).padStart(2, '0')} · ${esc(s.group)} · ${esc(s.family)} · ${s.paletteSize} colors · seed ${s.seed}</div>
+    <h2>${esc(s.name)}</h2>
+    <p style="margin:6px 0 2px"><b>${esc(s.subtitle)}</b> ${esc(s.description)}</p>${flags(s)}
+    <video src="${s.id}/clip.mp4" autoplay muted loop playsinline controls style="margin-top:14px"></video>
+    <div class="stills"><span></span><b class="small muted">Start</b><b class="small muted">+12 s</b><b class="small muted">+90 s</b>${rows}</div>
+  </section>
+  <aside class="side">
+    <div class="box"><h3>Decision</h3><div class="decide">${['keep', 'merge', 'cut', 'unsure'].map(k => `<button data-d="${k}" aria-pressed="${d.decision === k}" class="${d.decision === k ? k : ''}">${k}</button>`).join('')}</div>
+      <label class="small muted" style="display:block;margin-top:10px">Merge into / closest sibling<select id="into"><option value="">—</option>${options}</select></label>
+      <label class="small muted" style="display:block;margin-top:10px">Notes<textarea id="notes" placeholder="What works, what doesn't, which use case…">${esc(d.notes)}</textarea></label></div>
+    <div class="box"><h3>Scale check</h3><div class="scales"><img class="thumb" src="${still(s)}" alt="Thumbnail size"><span class="small muted">Thumbnail<br>size</span></div>
+      <div class="crop" style="background-image:url('${still(s)}');margin-top:10px" role="img" aria-label="Centre crop at 4x"></div><div class="small muted">Centre crop at 4×, native pixels</div></div>
+    <div class="box"><h3>Motion</h3>${spark(s.motion.series)}</div>
+    <div class="box neighbors"><h3>Statistically similar</h3>${(s.neighbors || []).map(n => `<a href="#${n.id}"><img src="${still(byId[n.id])}" alt=""><span>${String(n.number).padStart(2, '0')} ${esc(n.name)}</span><span class="small muted">${n.distance}</span></a>`).join('')}<div class="small muted">Lower is closer. Based on coverage, edge density, run lengths and motion, not on how it looks to a person.</div></div>
+  </aside></div>`;
+}
+
+function current() { return byId[decodeURIComponent(location.hash.slice(1))]; }
+function render() {
+  progress();
+  const s = current();
+  main.innerHTML = s ? detail(s) : overview();
+  if (!s) return;
+  main.querySelectorAll('[data-d]').forEach(b => b.onclick = () => decide(s, b.dataset.d));
+  main.querySelector('#into').onchange = e => { decisions[s.id] = { ...decisions[s.id], into: e.target.value }; save(); };
+  main.querySelector('#notes').oninput = e => { decisions[s.id] = { ...decisions[s.id], notes: e.target.value }; save(); };
+  main.querySelectorAll('.stills img').forEach(img => img.onclick = () => { lightbox.querySelector('img').src = img.src; lightbox.classList.add('open'); });
+}
+function decide(s, value) {
+  const prev = decisions[s.id] || {};
+  decisions[s.id] = { ...prev, decision: prev.decision === value ? undefined : value, at: new Date().toISOString() };
+  save(); render();
+}
+lightbox.onclick = () => lightbox.classList.remove('open');
+addEventListener('hashchange', () => { render(); scrollTo(0, 0); });
+addEventListener('keydown', e => {
+  if (e.target.matches('textarea,select,input')) return;
+  const s = current();
+  if (e.key === 'Escape') { if (lightbox.classList.contains('open')) lightbox.classList.remove('open'); else location.hash = ''; return; }
+  if (!s) return;
+  const i = studies.indexOf(s);
+  if (e.key === 'ArrowRight' && studies[i + 1]) location.hash = studies[i + 1].id;
+  if (e.key === 'ArrowLeft' && studies[i - 1]) location.hash = studies[i - 1].id;
+  const map = { k: 'keep', m: 'merge', c: 'cut', u: 'unsure' };
+  if (map[e.key.toLowerCase()]) decide(s, map[e.key.toLowerCase()]);
+});
+document.querySelector('#export').onclick = () => {
+  const payload = { tool: 'dithr-review', version: 1, exportedAt: new Date().toISOString(), decisions: studies.map(s => ({ id: s.id, number: s.number, family: s.family, name: s.name, ...(decisions[s.id] || {}) })) };
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+  a.download = 'review-decisions.json'; a.click(); URL.revokeObjectURL(a.href);
+};
+document.querySelector('#importBtn').onclick = () => document.querySelector('#import').click();
+document.querySelector('#import').onchange = async e => {
+  const file = e.target.files[0]; if (!file) return;
+  try {
+    const json = JSON.parse(await file.text());
+    if (json.tool !== 'dithr-review' || !Array.isArray(json.decisions)) throw new Error('Not a review export.');
+    for (const item of json.decisions) if (byId[item.id]) decisions[item.id] = { decision: ['keep', 'merge', 'cut', 'unsure'].includes(item.decision) ? item.decision : undefined, into: byId[item.into] ? item.into : '', notes: String(item.notes || '').slice(0, 4000), at: item.at };
+    save(); render();
+  } catch (error) { alert(`Import failed: ${error.message}`); }
+};
+render();
+</script>
+</body>
+</html>
