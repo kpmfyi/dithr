@@ -89,7 +89,10 @@ export function ExportDrawer({ recipe, output, setOutput, busy, ready, onStill, 
         <p className="hint">Recording plays the study in real time, so keep this tab visible. Slow devices record fewer distinct frames. The studies never repeat, so clips do not loop seamlessly.</p>
         <div className="export-row">
           {record.phase === 'idle' ? <button className="btn btn-fill" disabled={blocked || !ready || !videoFormat} onClick={() => onRecord(seconds, fps)}>Record {seconds} s video</button>
-            : <><button className="btn" onClick={onCancelRecord}>Stop</button><span className="hint" style={{ margin: 0 }}>{record.phase === 'recording' ? `Recording ${Math.round(record.progress * 100)}%` : 'Finishing the file…'}</span></>}
+            : record.phase === 'recording'
+              ? <><button className="btn" onClick={onCancelRecord}>Stop</button><span className="hint" style={{ margin: 0 }}>Recording {Math.round(record.progress * 100)}%</span></>
+              // The capture is complete; stopping now would only discard a finished clip.
+              : <span className="hint" style={{ margin: 0 }}>Finishing the file…</span>}
         </div>
         {record.phase !== 'idle' && <div className="progress" role="progressbar" aria-valuenow={Math.round(record.progress * 100)} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${record.progress * 100}%` }}/></div>}
       </section>

@@ -90,11 +90,58 @@ try {
   await page.getByRole('button', { name: '5 s', exact: true }).click();
   const record = page.getByRole('button', { name: /Record 5 s video/ });
   if (await record.isEnabled()) {
-    [download] = await Promise.all([page.waitForEvent('download', { timeout: 60000 }), record.click()]);
+    // While recording, the recipe is locked even with the export drawer closed.
+    const recorded = await recipe();
+    const clip = page.waitForEvent('download', { timeout: 60000 });
+    await record.click();
+    await page.locator('.recording-badge').waitFor();
+    await page.keyboard.press('Escape');
+    assert.ok(await page.getByRole('button', { name: 'Roll', exact: true }).isDisabled());
+    assert.ok(await page.getByRole('button', { name: /^Studies/ }).isDisabled());
+    assert.ok(await page.getByRole('button', { name: 'Previous study' }).isDisabled());
+    await page.locator('.identity').click({ position: { x: 4, y: 4 } });
+    for (const key of ['ArrowRight', 'Space', 'ControlOrMeta+z']) await page.keyboard.press(key);
+    await settle();
+    assert.deepEqual(await recipe(), recorded);
+    download = await clip;
     file = `${out}/clip.${download.suggestedFilename().split('.').pop()}`; await download.saveAs(file);
     assert.ok((await readFile(file)).length > 2000);
-    checks.push(`5 s video recorded (${download.suggestedFilename()})`);
+    await page.locator('.recording-badge').waitFor({ state: 'detached' });
+    assert.ok(await page.getByRole('button', { name: 'Roll', exact: true }).isEnabled());
+    checks.push(`5 s video recorded (${download.suggestedFilename()}); recipe locked during recording, unlocked after`);
+    await page.getByRole('button', { name: 'Export', exact: true }).click();
+    await page.getByRole('tab', { name: 'Video' }).click();
   } else checks.push('video recording unavailable in this browser (button disabled, as designed)');
+
+  // A recorder that cannot start must leave the studio unlocked at preview size.
+  {
+    const failing = await context.newPage();
+    failing.on('pageerror', e => errors.push(e.message));
+    await failing.addInitScript(() => {
+      const Original = window.MediaRecorder;
+      if (!Original) return;
+      window.MediaRecorder = class extends Original { constructor() { throw new Error('Simulated recorder failure.'); } };
+      window.MediaRecorder.isTypeSupported = type => Original.isTypeSupported(type);
+    });
+    await failing.goto(`${url}/?study=tartan`, { waitUntil: 'networkidle' });
+    await failing.waitForFunction(() => document.querySelector('canvas') && !document.querySelector('.canvas-note'), null, { timeout: 60000 });
+    await failing.getByRole('button', { name: 'Export', exact: true }).click();
+    await failing.getByRole('tab', { name: 'Video' }).click();
+    await failing.getByRole('button', { name: /^Thumbnail/ }).click();
+    const failingRecord = failing.getByRole('button', { name: /Record \d+ s video/ });
+    if (await failingRecord.isEnabled()) {
+      await failingRecord.click();
+      await failing.getByRole('status').filter({ hasText: 'Recording could not start: Simulated recorder failure.' }).waitFor();
+      assert.equal(await failing.locator('.recording-badge').count(), 0);
+      assert.ok(await failingRecord.isEnabled());
+      await failing.keyboard.press('Escape');
+      assert.ok(await failing.getByRole('button', { name: 'Roll', exact: true }).isEnabled());
+      // Thumbnail export is 640 × 360; the 16:9 preview at the default detail is 960 px wide.
+      assert.equal(await failing.evaluate(() => document.querySelector('canvas').width), 960, 'preview stayed at export size');
+      checks.push('a recorder that fails to start reports it and restores the preview');
+    } else checks.push('recorder failure path skipped: no recorder in this browser');
+    await failing.close();
+  }
 
   await page.getByRole('tab', { name: 'Code' }).click();
   [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: /Download code \+ source/ }).click()]);
