@@ -1,4 +1,4 @@
-import { HalfFloatType, NearestFilter, NoColorSpace, RenderTarget, Vector2, Vector4 } from 'three';
+import { DataTexture, HalfFloatType, NearestFilter, NoColorSpace, RenderTarget, Vector2, Vector4 } from 'three';
 import { MeshBasicNodeMaterial, QuadMesh, type Node, type WebGPURenderer } from 'three/webgpu';
 import { Fn, hash as pixelHash, uint, abs, cos, float, floor, fract, max, mix, sin, smoothstep, step, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
 import { createKitEvolution, type Controls, type KitScore } from './kit-evolution';
@@ -14,6 +14,18 @@ export type KitInputs = {
   seed: ScalarUniform; scale: ScalarUniform; speed: ScalarUniform;
   intensity: ScalarUniform; detail: ScalarUniform; aspect: ScalarUniform;
   colors: ReturnType<typeof uniform<'vec3'>>[];
+  audio?: QuadUniform;
+  spectrum?: DataTexture;
+  motion?: DataTexture;
+  camera?: DataTexture;
+  videoNode?: ReturnType<typeof texture>;
+  videoMeta?: QuadUniform;
+  motionMeta?: QuadUniform;
+  motionGesture?: QuadUniform;
+  motionSurge?: ScalarUniform;
+  pointer?: QuadUniform;
+  pointerActive?: ScalarUniform;
+  ditherMode?: ScalarUniform;
 };
 
 export function hash(p: Point): Scalar {
@@ -68,6 +80,20 @@ export type StepContext = {
   q: Point; bend: Scalar; fold: Scalar; domain: Point; field: Scalar; other: Scalar;
   arrivals: (point: Point) => { gust: Point; mass: Scalar; level: Scalar; peak: Scalar };
   local: { gust: Point; mass: Scalar; level: Scalar; peak: Scalar };
+  /** Local webcam/crowd motion at a UV point: (magnitude, signed vx, signed vy, presence). */
+  motionAt: (point: Point) => Quad;
+  /** Local high-detail camera features at a UV point: (auto-luma, Sobel edge, fg delta, contrast). */
+  cameraAt: (point: Point) => Quad;
+  /** Pre-sampled local motion at `st` (saves a texture fetch per pixel). */
+  localMotion: Quad;
+  /** Pre-sampled local camera features at `st`. */
+  localCamera: Quad;
+  /** Global motion summary: (energy, cx, cy, active). */
+  motionMeta: QuadUniform;
+  /** Expressive gesture summary: (sweepX, sweepY, spread, stillness). */
+  motionGesture: QuadUniform;
+  /** Global motion surge impulse in [0, 1]. */
+  motionSurge: ScalarUniform;
   /** History at a texture coordinate. At epoch boundaries both lanes read the primed shadow. */
   read: (point: Point) => Quad;
   at: (offset: Point) => Quad;
@@ -115,6 +141,17 @@ export function createKitStudy(u: KitInputs, family: string, graph: KitGraph, co
   const drift = uniform(new Vector4()), warp = uniform(new Vector4());
   const slow = uniform(new Vector4()), fast = uniform(new Vector4());
   const control = uniform(new Vector4()), control2 = uniform(new Vector4());
+  const audio = u.audio ?? uniform(new Vector4());
+  const pointer = u.pointer ?? uniform(new Vector4(0.5, 0.5, 0, 0));
+  const pointerActive = u.pointerActive ?? uniform(0);
+  const specNode = u.spectrum ? texture(u.spectrum) : null;
+  const motionNode = u.motion ? texture(u.motion) : null;
+  const cameraNode = u.camera ? texture(u.camera) : null;
+  const videoNode = u.videoNode ?? null;
+  const videoMeta = u.videoMeta ?? uniform(new Vector4(0, 1, 1 / 320, 1 / 240));
+  const motionMeta = u.motionMeta ?? uniform(new Vector4(0, 0.5, 0.5, 0));
+  const motionGesture = u.motionGesture ?? uniform(new Vector4(0, 0, 0, 0));
+  const motionSurge = u.motionSurge ?? uniform(0);
   let evolutionSeed = -1;
   let evolution = createKitEvolution(0, salt, controls);
   const targets = [0, 1].map(() => new RenderTarget(maxEdge, maxEdge, {
@@ -135,16 +172,62 @@ export function createKitStudy(u: KitInputs, family: string, graph: KitGraph, co
     const domain = q.add(vec2(bend, fold).sub(.5).mul(warp.x.mul(2.4)));
     const field = noise(domain.mul(1.5).add(drift.zw).add(s));
     const other = noise(domain.mul(2.1).sub(drift.yx).add(s.mul(.7)));
+    const motionAt = (point: Point): Quad => {
+      if (!motionNode) return vec4(0, 0, 0, 0);
+      const raw = motionNode.sample(point.clamp(vec2(0), vec2(1)));
+      const act = motionMeta.w;
+      return vec4(raw.r.mul(act), raw.g.sub(.5).mul(2).mul(act), raw.b.sub(.5).mul(2).mul(act), raw.a.mul(act));
+    };
+    const cameraAt = (point: Point): Quad => {
+      if (!cameraNode) return vec4(0, 0, 0, 0);
+      const uvPt = point.clamp(vec2(0), vec2(1));
+      const raw = cameraNode.sample(uvPt);
+      const act = motionMeta.w;
+      if (!videoNode) return vec4(raw.r.mul(act), raw.g.mul(act), raw.b.mul(act), raw.a.mul(act));
+      // When full-res GPU VideoTexture is active, compute razor-sharp luma & Sobel edges directly on GPU.
+      const vOn = step(.5, videoMeta.x).mul(act);
+      const vx = mix(uvPt.x, float(1).sub(uvPt.x), step(.5, videoMeta.y));
+      const vuv = vec2(vx, uvPt.y);
+      const lumaOf = (p: Point) => {
+        const c = videoNode.sample(p.clamp(vec2(0), vec2(1))).rgb;
+        return c.r.mul(.299).add(c.g.mul(.587)).add(c.b.mul(.114));
+      };
+      const stepUv = vec2(videoMeta.z.mul(2), videoMeta.w.mul(2));
+      const vC = lumaOf(vuv);
+      const vL = lumaOf(vuv.sub(vec2(stepUv.x, 0))), vR = lumaOf(vuv.add(vec2(stepUv.x, 0)));
+      const vD = lumaOf(vuv.sub(vec2(0, stepUv.y))), vU = lumaOf(vuv.add(vec2(0, stepUv.y)));
+      const vEdge = abs(vR.sub(vL)).add(abs(vU.sub(vD))).mul(2.4).clamp(0, 1);
+      const luma = mix(raw.r, vC, vOn).mul(act);
+      const edge = mix(raw.g, max(vEdge, raw.g.mul(.6)), vOn).mul(act);
+      return vec4(luma, edge, raw.b.mul(act), raw.a.mul(act));
+    };
+    const localMotion = motionAt(st).toVar();
+    const localCamera = cameraAt(st).toVar();
     const arrivals = (point: Point) => {
       const gust = vec2(0).toVar(), mass = float(.01).toVar(), deposit = float(0).toVar(), peak = float(0).toVar();
+      const rowSpec = specNode ? specNode.sample(vec2(point.y, .5)).r : float(0);
+      const energy = float(1).add(audio.x.mul(.85)).add(audio.w.mul(1.6)).add(rowSpec.mul(.95));
       for (const event of events) {
         const delta = point.sub(event.a.xy).mul(vec2(u.aspect, 1));
         const radius = delta.div(vec2(event.b.y, 1)).length().div(event.a.z);
-        const footprint = float(1).sub(smoothstep(.25, 1.5, radius)).mul(event.a.w);
+        const footprint = float(1).sub(smoothstep(.25, 1.5, radius)).mul(event.a.w).mul(energy);
         gust.addAssign(vec2(cos(event.b.x), sin(event.b.x)).mul(footprint));
         mass.addAssign(footprint); deposit.addAssign(footprint.mul(event.b.z));
         peak.assign(max(peak, footprint));
       }
+      // Interactive canvas pointer vortex / brush (strictly zero when idle).
+      const pDelta = point.sub(pointer.xy).mul(vec2(u.aspect, 1));
+      const pFoot = float(1).sub(smoothstep(.02, .22, pDelta.length())).mul(pointerActive);
+      gust.addAssign(pointer.zw.mul(14).add(vec2(pDelta.y.negate(), pDelta.x).mul(4)).mul(pFoot));
+      mass.addAssign(pFoot.mul(1.5));
+      deposit.addAssign(pFoot.mul(.95));
+      peak.assign(max(peak, pFoot.mul(1.25)));
+      // Live webcam / crowd optical flow (strictly zero when camera is off).
+      const m = motionAt(point);
+      gust.addAssign(vec2(m.y, m.z).mul(6).mul(m.x));
+      mass.addAssign(m.x.mul(1.2));
+      deposit.addAssign(m.w.mul(.85));
+      peak.assign(max(peak, m.x.mul(1.3)));
       return { gust: gust.div(mass), mass, level: deposit.div(mass), peak };
     };
     const local = arrivals(st);
@@ -160,7 +243,7 @@ export function createKitStudy(u: KitInputs, family: string, graph: KitGraph, co
     };
     const coin = (salt: number) => pixelHash(uint(pixel.x).add(uint(pixel.y).mul(65537)).add(uint(carrier)).add(uint(salt)));
     const { evolve, seed } = graph.step({ u, s, st, pixel, texel, dimensions, tick, carrier, drift, warp, slow, fast, control, control2,
-      toDomain, q, bend, fold, domain, field, other, arrivals, local, read, at, wrapped, bounded, coin, finish });
+      toDomain, q, bend, fold, domain, field, other, arrivals, local, motionAt, cameraAt, localMotion, localCamera, motionMeta, motionGesture, motionSurge, read, at, wrapped, bounded, coin, finish });
     const main = evolve(v => v.xy), shadow = evolve(v => v.zw);
     const prime = max(initialize, float(1).sub(step(.5, abs(tick.mod(256).sub(128)))));
     return vec4(mix(main, seed, initialize), mix(shadow, seed, prime));
@@ -170,11 +253,17 @@ export function createKitStudy(u: KitInputs, family: string, graph: KitGraph, co
   material.depthTest = false; material.depthWrite = false; material.toneMapped = false;
   const count = u.colors.length;
   const fold = [[0, 1, 1, 1, 1], [0, 1, 2, 2, 1], [0, 1, 2, 3, 1], [0, 1, 2, 3, 4]][Math.max(0, Math.min(3, count - 2))];
+  const mode = u.ditherMode ?? uniform(0);
   material.colorNode = Fn(() => {
     const pixel = floor(uv().mul(screen)), st = pixel.add(.5).div(screen);
     const cell = floor(st.mul(dimensions));
     const place = graph.dither === 'cell' ? cell : pixel;
-    const threshold = cellHash(place, u.seed.mul(65535));
+    const baseThreshold = cellHash(place, u.seed.mul(65535));
+    const b4 = bayer(place, 4).add(1 / 32);
+    const b8 = bayer(place, 8).add(1 / 128);
+    const ign = fract(float(52.9829189).mul(fract(place.x.mul(.06711056).add(place.y.mul(.00583715)))));
+    const diag = fract(place.x.add(place.y).mul(.25).add(place.x.sub(place.y).mul(.0625)));
+    const threshold = mix(mix(mix(mix(mix(baseThreshold, b4, step(.5, mode)), b8, step(1.5, mode)), ign, step(2.5, mode)), diag, step(3.5, mode)), float(.5), step(4.5, mode));
     const state = result.sample(st);
     const sample = (offset: Point) => result.sample(st.add(offset.div(dimensions)).clamp(vec2(0), vec2(1)));
     return graph.display({ u, pixel, st, cell, dimensions, screen, state, threshold, tick, carrier, control, control2, slow, fast, sample,

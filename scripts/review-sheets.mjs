@@ -9,7 +9,7 @@ import { mkdir, writeFile, readFile, access, readdir, rm } from 'node:fs/promise
 import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { presets, families, validateRecipe, GENERATOR_VERSION, isPixelSorter, isDeparture, isDamage, isEntropy, isIntricacy, isSynthesis, isMechanism, isPattern, isRaster, isMatter, isLogic } from '../src/seedbank/recipes.ts';
+import { presets, families, validateRecipe, GENERATOR_VERSION, isPixelSorter, isDeparture, isDamage, isEntropy, isIntricacy, isSynthesis, isMechanism, isPattern, isRaster, isMatter, isLogic, isAleatory, isTransient, isPresence, isProjection } from '../src/seedbank/recipes.ts';
 import { palettePresets, paletteVariant } from '../src/workbench/palettes.ts';
 import { launch, openConsumer } from './browser-support.mjs';
 
@@ -35,7 +35,7 @@ const W = 960, H = 640;
 
 const group = family => family === 'broken-lcd' ? 'Signal' : isPixelSorter(family) ? 'Pixel sorter' : isDeparture(family) ? 'Departure'
   : isDamage(family) ? 'Damage' : isEntropy(family) ? 'Entropy' : isIntricacy(family) ? 'Intricacy' : isSynthesis(family) ? 'Synthesis'
-  : isMechanism(family) ? 'Mechanism' : isPattern(family) ? 'Pattern' : isRaster(family) ? 'Raster' : isMatter(family) ? 'Matter' : isLogic(family) ? 'Logic' : 'Other';
+  : isMechanism(family) ? 'Mechanism' : isPattern(family) ? 'Pattern' : isRaster(family) ? 'Raster' : isMatter(family) ? 'Matter' : isLogic(family) ? 'Logic' : isAleatory(family) ? 'Aleatory' : isTransient(family) ? 'Transient' : isPresence(family) ? 'Presence' : isProjection(family) ? 'Projection' : 'Other';
 
 const exists = async path => { try { await access(path); return true; } catch { return false; } };
 await mkdir(out, { recursive: true });

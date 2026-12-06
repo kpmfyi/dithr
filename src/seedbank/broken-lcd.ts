@@ -1,5 +1,5 @@
 import { pigmentRoles } from './palette';
-import { HalfFloatType, NearestFilter, NoColorSpace, RenderTarget, Vector2, Vector4 } from 'three';
+import { DataTexture, HalfFloatType, NearestFilter, NoColorSpace, RenderTarget, Vector2, Vector4 } from 'three';
 import { MeshBasicNodeMaterial, QuadMesh, type Node, type WebGPURenderer } from 'three/webgpu';
 import { createLcdEvolution } from './lcd-evolution';
 import { Fn, abs, cos, float, floor, fract, max, min, mix, sin, smoothstep, step, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
@@ -11,6 +11,10 @@ type Inputs = {
   seed: ScalarUniform; scale: ScalarUniform; speed: ScalarUniform;
   intensity: ScalarUniform; detail: ScalarUniform; aspect: ScalarUniform;
   colors: ReturnType<typeof uniform<'vec3'>>[];
+  audio?: ReturnType<typeof uniform<'vec4'>>;
+  spectrum?: DataTexture;
+  pointer?: ReturnType<typeof uniform<'vec4'>>;
+  pointerActive?: ScalarUniform;
 };
 
 function hash(p: Point): Scalar {
@@ -36,6 +40,10 @@ export function createBrokenLcd(u: Inputs) {
   const drift = uniform(new Vector4()), warp = uniform(new Vector4());
   const birthA = uniform(new Vector4()), birthB = uniform(new Vector4());
   const birthShapeA = uniform(new Vector4()), birthShapeB = uniform(new Vector4());
+  const audio = u.audio ?? uniform(new Vector4());
+  const pointer = u.pointer ?? uniform(new Vector4(.5, .5, 0, 0));
+  const pointerActive = u.pointerActive ?? uniform(0);
+  const specNode = u.spectrum ? texture(u.spectrum) : null;
   let evolutionSeed = -1;
   let evolution = createLcdEvolution(0);
   const targets = [0, 1].map(() => new RenderTarget(384, 384, {
@@ -69,7 +77,12 @@ export function createBrokenLcd(u: Inputs) {
     const shape = mix(longField, islands, warp.y).sub(.5).mul(3.1).add(.5);
     const eddies = noise(p.mul(vec2(4.8, 5.3)).add(drift.xy.mul(.37)).add(s));
     const contours = fract(eddies.mul(mix(5, 9, u.detail)).add(warp.z));
-    const source = mix(mix(lines, shape, 7.2), contours, .55).toVar();
+    const rowSpec = specNode ? specNode.sample(vec2(st.y, .5)).r : float(0);
+    const pFoot = float(1).sub(smoothstep(.02, .2, st.sub(pointer.xy).mul(vec2(u.aspect, 1)).length())).mul(pointerActive);
+    const source = mix(mix(lines, shape, 7.2), contours, .55)
+      .add(rowSpec.mul(lines.sub(.5).mul(2.2)))
+      .add(audio.w.mul(contours.sub(.5).mul(1.8)))
+      .add(pFoot.mul(1.6)).toVar();
 
     // Organic local replenishment at seeded, irregular times. These masks have
     // independent locations, sizes and orientations, and never reset the canvas.

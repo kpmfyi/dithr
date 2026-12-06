@@ -1,5 +1,5 @@
 import { pigmentRoles } from './palette';
-import { HalfFloatType, NearestFilter, NoColorSpace, RenderTarget, Vector2, Vector4 } from 'three';
+import { DataTexture, HalfFloatType, NearestFilter, NoColorSpace, RenderTarget, Vector2, Vector4 } from 'three';
 import { MeshBasicNodeMaterial, QuadMesh, type Node, type WebGPURenderer } from 'three/webgpu';
 import type { DepartureFamily } from './recipes';
 import { createImpulseEvolution } from './impulse-evolution';
@@ -13,6 +13,10 @@ type Inputs = {
   seed: ScalarUniform; scale: ScalarUniform; speed: ScalarUniform;
   intensity: ScalarUniform; detail: ScalarUniform; aspect: ScalarUniform;
   colors: ReturnType<typeof uniform<'vec3'>>[];
+  audio?: ReturnType<typeof uniform<'vec4'>>;
+  spectrum?: DataTexture;
+  pointer?: ReturnType<typeof uniform<'vec4'>>;
+  pointerActive?: ScalarUniform;
 };
 
 function hash(p: Point): Scalar {
@@ -41,6 +45,10 @@ export function createDeparture(u: Inputs, family: DepartureFamily) {
   const screen = uniform(new Vector2(960, 640));
   const tick = uniform(0), initialize = uniform(1);
   const drift = uniform(new Vector4()), warp = uniform(new Vector4());
+  const audio = u.audio ?? uniform(new Vector4());
+  const pointer = u.pointer ?? uniform(new Vector4(.5, .5, 0, 0));
+  const pointerActive = u.pointerActive ?? uniform(0);
+  const specNode = u.spectrum ? texture(u.spectrum) : null;
   let evolutionSeed = -1;
   let evolution = createLcdEvolution(0);
   const targets = [0, 1].map(() => new RenderTarget(384, 384, {
@@ -143,7 +151,12 @@ export function createDeparture(u: Inputs, family: DepartureFamily) {
       source = ridge.mul(breaks);
       velocity = vec2(warpField.sub(.5), bend.sub(.5).negate()).mul(6.5);
     }
-    source = source.clamp(0, 1);
+    const rowSpec = specNode ? specNode.sample(vec2(st.y, .5)).r : float(0);
+    const pDelta = st.sub(pointer.xy).mul(vec2(u.aspect, 1));
+    const pFoot = float(1).sub(smoothstep(.02, .22, pDelta.length())).mul(pointerActive);
+    source = source.add(audio.w.mul(.38)).add(rowSpec.mul(.24)).add(pFoot.mul(.75)).clamp(0, 1);
+    velocity = velocity.mul(float(1).add(audio.x.mul(.9)).add(audio.w.mul(1.3)).add(rowSpec.mul(.75)))
+      .add(pointer.zw.mul(16).mul(pFoot));
     const boundary = float(1).sub(step(.5, tick.mod(256)));
     const prior = previous.sample(st);
     const old = mix(prior, prior.zwzw, boundary);

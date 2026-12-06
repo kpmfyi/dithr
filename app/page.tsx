@@ -15,6 +15,12 @@ import { useRecipeHistory } from './components/use-recipe-history';
 import { ShapeControls } from './components/tune-shape';
 import { ColorControls } from './components/tune-color';
 import { FrameControls } from './components/tune-frame';
+import { AudioControls } from './components/tune-audio';
+import { ditherModes, IDLE_MOTION, IDLE_POINTER, SILENT_AUDIO, type AudioFrame, type DitherMode, type MotionFrame, type PointerState, type SedimentMode, type VideoMixMode } from '../src/seedbank/audio';
+import { createAudioEngine, defaultAudioRouting, evaluateAudioPatch, type AudioEngine, type AudioRouting, type AudioSourceKind } from '../src/workbench/audio-engine';
+import { createMotionEngine, defaultMotionSettings, type CameraDevice, type MotionEngine, type MotionSettings, type MotionSourceKind } from '../src/workbench/motion-engine';
+import { forgeSignalPalette, morphPalettesOklch, signalGrammars } from '../src/workbench/palette-forge';
+import { defaultSongFormChoreography, type SongFormChoreography, type SongFormSnapshot } from '../src/workbench/song-form';
 import { StudyDrawer } from './components/study-drawer';
 import { PaletteDrawer, applyFilter, emptyFilter, type PaletteFilter } from './components/palette-drawer';
 import { ExportDrawer, downloadFile, type RecordState } from './components/export-panel';
@@ -39,7 +45,38 @@ export default function Studio() {
   const [paletteFilter, setPaletteFilter] = useState<PaletteFilter>(emptyFilter);
   const pool = useMemo(() => applyFilter(paletteFilter), [paletteFilter]);
   const [drawer, setDrawer] = useState<null | 'studies' | 'palettes' | 'export'>(null);
-  const [tab, setTab] = useState<'shape' | 'color' | 'frame'>('shape');
+  const [tab, setTab] = useState<'shape' | 'color' | 'frame' | 'audio'>('shape');
+  const [audioSource, setAudioSource] = useState<AudioSourceKind>('off');
+  const [audioFileName, setAudioFileName] = useState('');
+  const [audioRouting, setAudioRouting] = useState<AudioRouting>(defaultAudioRouting);
+  const [audioMeter, setAudioMeter] = useState<AudioFrame>(SILENT_AUDIO);
+  const [motionSource, setMotionSource] = useState<MotionSourceKind>('off');
+  const [motionSettings, setMotionSettings] = useState<MotionSettings>(defaultMotionSettings);
+  const [motionMeter, setMotionMeter] = useState<MotionFrame>(IDLE_MOTION);
+  const [motionStatus, setMotionStatus] = useState('');
+  const [bgLocked, setBgLocked] = useState(false);
+  const [cameraDevices, setCameraDevices] = useState<CameraDevice[]>([]);
+  const [cameraDeviceId, setCameraDeviceId] = useState('');
+  const [ditherMode, setDitherMode] = useState<DitherMode>('default');
+  const [morphEnabled, setMorphEnabled] = useState(false);
+  const [morphTarget, setMorphTarget] = useState<string[]>(() => forgeSignalPalette('nocturne-acid', 7919));
+  const [chromaOverdrive, setChromaOverdrive] = useState(0.35);
+  const [videoMixMode, setVideoMixMode] = useState<VideoMixMode>('off');
+  const [videoMix, setVideoMix] = useState(0.55);
+  const [sedimentMode, setSedimentMode] = useState<SedimentMode>('off');
+  const [sediment, setSediment] = useState(0.72);
+  const [choreography, setChoreography] = useState<SongFormChoreography>(defaultSongFormChoreography);
+  const [songFormMeter, setSongFormMeter] = useState<SongFormSnapshot>({ tension: 0, sectionAge: 0, sectionId: 0, transition: 0, novelty: 0, energyDelta: 0, phase: 'still', justChanged: false });
+  const audioEngine = useRef<AudioEngine | null>(null);
+  const motionEngine = useRef<MotionEngine | null>(null);
+  const sedimentResetRef = useRef(0);
+  const pointerRef = useRef<PointerState>({ ...IDLE_POINTER });
+  const draggingPointer = useRef(false);
+  const audioRoutingRef = useRef(audioRouting);
+  const motionSettingsRef = useRef(motionSettings);
+  const liveConfigRef = useRef({ ditherMode, morphEnabled, morphTarget, chromaOverdrive, videoMixMode, videoMix, sedimentMode, sediment, choreography });
+  const beatRoleShift = useRef(0);
+  const beatCooldown = useRef(0);
   const [rollLog, setRollLog] = useState<Recipe[]>([]);
   const [saved, setSaved] = useState<Recipe[]>([]);
   // Renderer lifecycle, the one running task (still export or recording) and playback
@@ -68,7 +105,28 @@ export default function Studio() {
   const clock = useRef(recipe.time);
   const renderedRecipe = useRef<Recipe | null>(null);
   const seek = useRef(false);
-  useLayoutEffect(() => { current.current = recipe; previewSettings.current = { output, previewEdge }; studioRef.current = studio; });
+  useLayoutEffect(() => {
+    current.current = recipe; previewSettings.current = { output, previewEdge }; studioRef.current = studio;
+    audioRoutingRef.current = audioRouting;
+    motionSettingsRef.current = motionSettings;
+    liveConfigRef.current = { ditherMode, morphEnabled, morphTarget, chromaOverdrive, videoMixMode, videoMix, sedimentMode, sediment, choreography };
+  });
+  useEffect(() => () => {
+    audioEngine.current?.dispose(); audioEngine.current = null;
+    motionEngine.current?.dispose(); motionEngine.current = null;
+  }, []);
+  useEffect(() => { audioEngine.current?.setSynthParams(audioRouting.synthBpm, audioRouting.synthAudible); }, [audioRouting.synthBpm, audioRouting.synthAudible]);
+  useEffect(() => {
+    motionEngine.current?.setMirror(motionSettings.mirror);
+    if (runtime.current && motionEngine.current?.videoElement) {
+      runtime.current.setVideoSource(motionEngine.current.videoElement, motionSettings.mirror);
+    }
+  }, [motionSettings.mirror]);
+  useEffect(() => {
+    if (runtime.current) {
+      runtime.current.setVideoSource(motionEngine.current?.videoElement ?? null, motionSettings.mirror);
+    }
+  }, [ready, motionSource, motionSettings.mirror]);
   const editable = useCallback(() => !exporting.current && can(studioRef.current, 'edit'), []);
   const info = families[recipe.family];
   const theme = useMemo(() => paletteTheme(recipe.palette), [recipe.palette]);
@@ -139,11 +197,87 @@ export default function Studio() {
   }, [recipe]);
   useEffect(() => {
     if (!ready || !playing || busy) return;
-    let request = 0, previous = performance.now(), display = 0;
+    let request = 0, previous = performance.now(), display = 0, meterDisplay = 0;
     const tick = (now: number) => {
       if (!document.hidden) {
-        clock.current = advanceTime(current.current.family, clock.current, Math.min((now - previous) / 1000, .05));
-        try { runtime.current?.render(clock.current); } catch (e) { dispatch({ type: 'renderFailed', message: (e as Error).message }); return; }
+        const dt = Math.min((now - previous) / 1000, .05);
+        const engine = audioEngine.current;
+        const mEngine = motionEngine.current;
+        const routing = audioRoutingRef.current;
+        const mCfg = motionSettingsRef.current;
+        const liveCfg = liveConfigRef.current;
+        const ptr = pointerRef.current;
+        if (!draggingPointer.current && ptr.active > 0) {
+          ptr.active = ptr.active > 0.02 ? ptr.active * 0.86 : 0;
+          ptr.vx *= 0.8; ptr.vy *= 0.8;
+        }
+        const videoMixActive = liveCfg.videoMixMode !== 'off' && liveCfg.videoMix > 0.001 && !!mEngine?.active;
+        const sedimentActive = liveCfg.sedimentMode !== 'off' && liveCfg.sediment > 0.001;
+        const liveActive = !!engine?.active || !!mEngine?.active || liveCfg.ditherMode !== 'default' || liveCfg.morphEnabled || ptr.active > 0.001 || videoMixActive || sedimentActive;
+        if (liveActive) {
+          const choreo = liveCfg.choreography;
+          const frame = engine?.active ? engine.sample(routing.gain, choreo.sensitivity) : SILENT_AUDIO;
+          const form: SongFormSnapshot = engine?.active ? engine.getSongForm() : { tension: 0, sectionAge: 0, sectionId: 0, transition: 0, novelty: 0, energyDelta: 0, phase: 'still', justChanged: false };
+          const mFrame = mEngine?.active ? mEngine.sample(mCfg.sensitivity, now / 1000) : IDLE_MOTION;
+          if (form.justChanged) {
+            if (choreo.autoSedimentReset) sedimentResetRef.current += 1;
+            if (choreo.autoRoleShift) beatRoleShift.current += 1;
+          }
+          if (routing.beatRoleShift && (frame.onset > 0.62 || mFrame.surge > 0.68) && now - beatCooldown.current > 240) {
+            beatRoleShift.current += 1;
+            beatCooldown.current = now;
+          }
+          const { live, timeScale } = evaluateAudioPatch(frame, routing, beatRoleShift.current);
+          if (choreo.autoRoleShift && !routing.beatRoleShift) {
+            live.roleShift = beatRoleShift.current;
+          }
+          if (engine?.active && choreo.tensionToDetail) {
+            live.detailDelta = (live.detailDelta ?? 0) + (form.tension - 0.3) * 0.45;
+          }
+          if (mEngine?.active && mCfg.motionToIntensity) {
+            live.intensityDelta = (live.intensityDelta ?? 0) + mFrame.energy * 0.55 + mFrame.surge * 0.4;
+          }
+          live.ditherMode = liveCfg.ditherMode;
+          live.pointer = ptr.active > 0.001 ? { ...ptr } : undefined;
+          live.motion = mEngine?.active ? mFrame : undefined;
+          live.videoMixMode = videoMixActive ? liveCfg.videoMixMode : 'off';
+          live.videoMix = videoMixActive ? liveCfg.videoMix : 0;
+          live.sedimentMode = sedimentActive ? liveCfg.sedimentMode : 'off';
+          live.sediment = sedimentActive ? liveCfg.sediment : 0;
+          live.sedimentReset = sedimentResetRef.current;
+          if (liveCfg.morphEnabled || (engine?.active && choreo.tensionToMorph && form.tension > 0.04) || (mEngine?.active && mCfg.roomColorSync && (mEngine.source === 'webcam' || mEngine.source === 'video' || mEngine.source === 'screen'))) {
+            const targetPalette = mEngine?.active && mCfg.roomColorSync && (mEngine.source === 'webcam' || mEngine.source === 'video' || mEngine.source === 'screen')
+              ? mEngine.roomPalette
+              : liveCfg.morphTarget;
+            const wave = Math.sin(now * 0.00055) * 0.5 + 0.5;
+            const t = mCfg.roomColorSync && !liveCfg.morphEnabled
+              ? Math.min(1, 0.55 + mFrame.energy * 0.35)
+              : engine?.active && choreo.tensionToMorph && !liveCfg.morphEnabled
+                ? Math.min(1, form.tension * 0.95 + form.transition * 0.35)
+                : Math.min(1, wave * 0.72 + frame.bass * 0.35 + frame.onset * 0.25 + mFrame.energy * 0.3 + form.tension * 0.25);
+            const boost = (frame.bass * 0.45 + frame.onset * 0.35 + mFrame.surge * 0.4 + form.tension * 0.3) * liveCfg.chromaOverdrive;
+            live.overridePalette = morphPalettesOklch(current.current.palette, targetPalette, t, boost);
+          }
+          const motionScale = mEngine?.active && mCfg.motionToSpeed ? 1 + mFrame.energy * 0.9 + mFrame.surge * 1.4 : 1;
+          clock.current = advanceTime(current.current.family, clock.current, dt * (engine?.active ? timeScale : 1) * motionScale);
+          try { runtime.current?.render(clock.current, frame, live); } catch (e) { dispatch({ type: 'renderFailed', message: (e as Error).message }); return; }
+          if (now - meterDisplay > 100) {
+            setAudioMeter(frame);
+            setMotionMeter(mFrame);
+            setSongFormMeter(form);
+            const nextStatus = mEngine?.resolution ?? '';
+            setMotionStatus(prev => prev === nextStatus ? prev : nextStatus);
+            meterDisplay = now;
+          }
+        } else {
+          clock.current = advanceTime(current.current.family, clock.current, dt);
+          try { runtime.current?.render(clock.current); } catch (e) { dispatch({ type: 'renderFailed', message: (e as Error).message }); return; }
+          if (now - meterDisplay > 200) {
+            setAudioMeter(prev => prev.level > 0 ? SILENT_AUDIO : prev);
+            setMotionMeter(prev => prev.active > 0 ? IDLE_MOTION : prev);
+            meterDisplay = now;
+          }
+        }
         if (now - display > 150) { setTime(clock.current); display = now; }
       }
       previous = now; request = requestAnimationFrame(tick);
@@ -151,6 +285,122 @@ export default function Studio() {
     request = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(request);
   }, [playing, ready, busy]);
+
+  const ensureAudio = () => { if (!audioEngine.current) audioEngine.current = createAudioEngine(); return audioEngine.current; };
+  const selectAudioSource = async (kind: Exclude<AudioSourceKind, 'file'>) => {
+    const engine = ensureAudio();
+    if (kind === 'off') {
+      engine.stop(); setAudioSource('off'); setAudioFileName(''); setAudioMeter(SILENT_AUDIO);
+      runtime.current?.render(clock.current);
+      return;
+    }
+    try {
+      if (kind === 'synth') {
+        await engine.startSynth(audioRouting.synthBpm, audioRouting.synthAudible);
+        setStatus(`Beat synth running at ${audioRouting.synthBpm} BPM.`);
+      } else {
+        await engine.startMic();
+        setStatus('Microphone audio connected.');
+      }
+      setAudioSource(kind); setAudioFileName('');
+      if (!playing) dispatch({ type: 'setPlaying', playing: true });
+    } catch (e) {
+      setStatus(`Audio input unavailable: ${(e as Error).message}`);
+      setAudioSource('off');
+    }
+  };
+  const selectAudioFile = async (file: File) => {
+    const engine = ensureAudio();
+    try {
+      await engine.startFile(file);
+      setAudioSource('file'); setAudioFileName(file.name);
+      setStatus(`Playing “${file.name}” through the audio patchbay.`);
+      if (!playing) dispatch({ type: 'setPlaying', playing: true });
+    } catch (e) {
+      setStatus(`Could not play audio file: ${(e as Error).message}`);
+      setAudioSource('off');
+    }
+  };
+  const triggerStrike = () => {
+    ensureAudio().strike();
+    if (!playing) dispatch({ type: 'setPlaying', playing: true });
+  };
+  const newMorphTarget = () => {
+    const g = signalGrammars[random32() % signalGrammars.length].id;
+    setMorphTarget(forgeSignalPalette(g, random32()));
+  };
+  const cycleDither = () => {
+    const idx = ditherModes.findIndex(m => m.id === ditherMode);
+    setDitherMode(ditherModes[(idx + 1) % ditherModes.length].id);
+  };
+  const ensureMotion = () => { if (!motionEngine.current) motionEngine.current = createMotionEngine(); return motionEngine.current; };
+  const selectMotionSource = async (kind: Exclude<MotionSourceKind, 'video'>, deviceId?: string) => {
+    const mEngine = ensureMotion();
+    if (kind === 'off') {
+      mEngine.stop(); setMotionSource('off'); setMotionMeter(IDLE_MOTION); setMotionStatus(''); setBgLocked(false);
+      runtime.current?.setVideoSource(null);
+      runtime.current?.render(clock.current);
+      return;
+    }
+    try {
+      if (kind === 'webcam') {
+        const devs = await mEngine.startWebcam(motionSettings.mirror, deviceId);
+        setCameraDevices(devs);
+        setCameraDeviceId(mEngine.selectedDeviceId);
+        setBgLocked(false);
+        runtime.current?.setVideoSource(mEngine.videoElement, motionSettings.mirror);
+        setStatus('Full-res GPU webcam + optical flow active.');
+      } else if (kind === 'screen') {
+        await mEngine.startScreen(false);
+        setBgLocked(false);
+        setMotionSettings(s => ({ ...s, mirror: false }));
+        runtime.current?.setVideoSource(mEngine.videoElement, false);
+        setStatus('Screen capture active through GPU VideoTexture.');
+      } else {
+        mEngine.startDemo();
+        setBgLocked(false);
+        runtime.current?.setVideoSource(null);
+        setStatus('Simulated crowd choreography active.');
+      }
+      setMotionSource(kind);
+      if (!playing) dispatch({ type: 'setPlaying', playing: true });
+    } catch (e) {
+      setStatus(`Camera unavailable: ${(e as Error).message}`);
+      setMotionSource('off');
+    }
+  };
+  const selectVideoFile = async (file: File) => {
+    const mEngine = ensureMotion();
+    try {
+      await mEngine.startVideoFile(file, motionSettings.mirror);
+      setBgLocked(false);
+      runtime.current?.setVideoSource(mEngine.videoElement, motionSettings.mirror);
+      setMotionSource('video');
+      setStatus(`Looping “${file.name}” through GPU VideoTexture + optical flow.`);
+      if (!playing) dispatch({ type: 'setPlaying', playing: true });
+    } catch (e) {
+      setStatus(`Could not play video file: ${(e as Error).message}`);
+      setMotionSource('off');
+    }
+  };
+  const cleaveSediment = () => {
+    sedimentResetRef.current += 1;
+    setStatus('Sediment cleaved.');
+  };
+  const triggerPhraseReset = () => {
+    const form = ensureAudio().triggerSectionReset();
+    setSongFormMeter(form);
+    if (choreography.autoSedimentReset) sedimentResetRef.current += 1;
+    if (choreography.autoRoleShift) beatRoleShift.current += 1;
+    setStatus(`Phrase reset · Section §${form.sectionId + 1}.`);
+  };
+  const toggleBgLock = () => {
+    const mEngine = motionEngine.current;
+    if (!mEngine) return;
+    if (mEngine.bgLocked) { mEngine.unlockBackground(); setBgLocked(false); setStatus('Adaptive background resumed.'); }
+    else { mEngine.lockBackground(); setBgLocked(true); setStatus('Clean background locked.'); }
+  };
+  const liveInstrumentOn = audioSource !== 'off' || motionSource !== 'off' || ditherMode !== 'default' || morphEnabled || videoMixMode !== 'off' || sedimentMode !== 'off';
 
   // Every recipe change goes through these; none of them act while a task holds the renderer.
   const choose = useCallback((next: Recipe) => { if (!editable()) return; end(); seek.current = true; setRecipe(validateRecipe(next)); }, [editable, end, setRecipe]);
@@ -209,7 +459,9 @@ export default function Studio() {
     const release = () => { cancelAnimationFrame(request); stream?.getTracks().forEach(t => t.stop()); exporting.current = false; resizePreview.current?.(); recording.current = null; };
     try {
       instance.resize(output.width, output.height);
-      stream = target.captureStream(fps);
+      const videoStream = target.captureStream(fps);
+      const audioTracks = audioEngine.current?.getAudioTracks() ?? [];
+      stream = new MediaStream([...videoStream.getVideoTracks(), ...audioTracks]);
       recorder = new MediaRecorder(stream, { mimeType: type[0], videoBitsPerSecond: Math.round(Math.min(40e6, Math.max(6e6, output.width * output.height * fps * .12))) });
       recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
       recorder.onerror = () => { failure ||= 'The browser stopped the recording.'; cancelled = true; if (recorder.state !== 'inactive') recorder.stop(); };
@@ -231,7 +483,34 @@ export default function Studio() {
     const tick = (now: number) => {
       const elapsed = (now - start) / 1000;
       clock.current = Math.min(timeLimit(clip.family), from + elapsed);
-      try { instance.render(clock.current); }
+      try {
+        const engine = audioEngine.current;
+        const mEngine = motionEngine.current;
+        const routing = audioRoutingRef.current;
+        const mCfg = motionSettingsRef.current;
+        const liveCfg = liveConfigRef.current;
+        const videoMixOn = liveCfg.videoMixMode !== 'off' && liveCfg.videoMix > 0.001 && !!mEngine?.active;
+        const sedimentOn = liveCfg.sedimentMode !== 'off' && liveCfg.sediment > 0.001;
+        if (engine?.active || mEngine?.active || liveCfg.ditherMode !== 'default' || liveCfg.morphEnabled || videoMixOn || sedimentOn) {
+          const frame = engine?.active ? engine.sample(routing.gain, liveCfg.choreography.sensitivity) : SILENT_AUDIO;
+          const mFrame = mEngine?.active ? mEngine.sample(mCfg.sensitivity, now / 1000) : IDLE_MOTION;
+          const { live } = evaluateAudioPatch(frame, routing, beatRoleShift.current);
+          live.ditherMode = liveCfg.ditherMode;
+          live.motion = mEngine?.active ? mFrame : undefined;
+          live.videoMixMode = videoMixOn ? liveCfg.videoMixMode : 'off';
+          live.videoMix = videoMixOn ? liveCfg.videoMix : 0;
+          live.sedimentMode = sedimentOn ? liveCfg.sedimentMode : 'off';
+          live.sediment = sedimentOn ? liveCfg.sediment : 0;
+          live.sedimentReset = sedimentResetRef.current;
+          if (liveCfg.morphEnabled) {
+            const t = Math.min(1, (Math.sin(now * 0.00055) * 0.5 + 0.5) * 0.72 + frame.bass * 0.35);
+            live.overridePalette = morphPalettesOklch(clip.palette, liveCfg.morphTarget, t, frame.bass * 0.4 * liveCfg.chromaOverdrive);
+          }
+          instance.render(clock.current, frame, live);
+        } else {
+          instance.render(clock.current);
+        }
+      }
       catch (e) {
         failure = `Recording stopped: ${(e as Error).message}`; cancelled = true; recorder.stop();
         if (runtime.current === instance) dispatch({ type: 'renderFailed', message: (e as Error).message });
@@ -260,13 +539,14 @@ export default function Studio() {
       if (e.key === ' ' || k === 'r') { e.preventDefault(); doRoll(); }
       else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { if (!target.closest('[role=tablist]')) { e.preventDefault(); navigate(e.key === 'ArrowRight' ? 1 : -1); } }
       else if (k === 'k' || k === 'p') { setTime(clock.current); dispatch({ type: 'togglePlaying' }); }
+      else if (k === 'b') triggerStrike();
       else if (k === 'f') fullscreen();
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
   });
 
-  const tabs = ['shape', 'color', 'frame'] as const;
+  const tabs = ['shape', 'color', 'frame', 'audio'] as const;
   return <div className="studio" style={themeStyle}>
     <header className="topbar">
       {/* A full reload is intentional: it starts a fresh session with a new random study. */}
@@ -287,7 +567,35 @@ export default function Studio() {
       <div className="stage-column">
         <section className="stage" aria-label="Shader preview">
           <div className="stage-fit">
-            <div className="canvas-frame" ref={frame} style={{ '--ratio': output.width / output.height } as CSSProperties}>
+            <div
+              className="canvas-frame"
+              ref={frame}
+              style={{ '--ratio': output.width / output.height } as CSSProperties}
+              onPointerDown={e => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const y = Math.max(0, Math.min(1, 1 - (e.clientY - rect.top) / Math.max(1, rect.height)));
+                draggingPointer.current = true;
+                pointerRef.current = { x, y, vx: 0, vy: 0, active: 1 };
+                if (!playing) dispatch({ type: 'setPlaying', playing: true });
+              }}
+              onPointerMove={e => {
+                if (!draggingPointer.current) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const y = Math.max(0, Math.min(1, 1 - (e.clientY - rect.top) / Math.max(1, rect.height)));
+                const prev = pointerRef.current;
+                pointerRef.current = {
+                  x, y,
+                  vx: Math.max(-1, Math.min(1, (x - prev.x) * 18)),
+                  vy: Math.max(-1, Math.min(1, (y - prev.y) * 18)),
+                  active: 1,
+                };
+              }}
+              onPointerUp={() => { draggingPointer.current = false; }}
+              onPointerCancel={() => { draggingPointer.current = false; }}
+              onPointerLeave={() => { draggingPointer.current = false; }}
+            >
               {!ready && !error && <div className="canvas-note">Starting the renderer…</div>}
               {error && <div className="canvas-note"><strong>This study could not render.</strong><p>{error}</p>
                 {backend === 'webgl2'
@@ -306,6 +614,33 @@ export default function Studio() {
             <button className="btn icon-btn" aria-label="Full screen" title="Full screen (F)" onClick={fullscreen}><Icon name="expand"/></button>
           </div>
         </div>
+        {liveInstrumentOn && (
+          <div className="live-strip" role="region" aria-label="Live instrument strip">
+            <span className="live-strip-label">Live</span>
+            <div className="live-strip-bars" aria-hidden="true">
+              <i style={{ height: `${Math.max(12, Math.round(audioMeter.bass * 100))}%` }} />
+              <i style={{ height: `${Math.max(12, Math.round(audioMeter.mid * 100))}%` }} />
+              <i style={{ height: `${Math.max(12, Math.round(audioMeter.treble * 100))}%` }} />
+              <i style={{ height: `${Math.max(12, Math.round(audioMeter.onset * 100))}%` }} />
+            </div>
+            <div className="live-strip-actions">
+              <button className="btn" disabled={busy} onClick={triggerStrike} title="Punch impulse (B)">Strike</button>
+              <button className="btn" disabled={busy} onClick={triggerPhraseReset} title="Trigger a clean section transition & sediment cleave">Phrase</button>
+              <button className="btn" disabled={busy} onClick={cycleDither} title="Cycle live dither screen">
+                Screen: {ditherModes.find(m => m.id === ditherMode)?.label}
+              </button>
+              <button className="btn" aria-pressed={morphEnabled} disabled={busy} onClick={() => setMorphEnabled(v => !v)}>Morph</button>
+              <button className="btn btn-ghost" disabled={busy} onClick={() => {
+                void selectAudioSource('off');
+                void selectMotionSource('off');
+                setDitherMode('default');
+                setMorphEnabled(false);
+                setVideoMixMode('off');
+                setSedimentMode('off');
+              }}>Reset live</button>
+            </div>
+          </div>
+        )}
         <div className="rollbar">
           <button className="roll-button" onClick={doRoll} disabled={busy || !canRoll} aria-keyshortcuts="Space R" title="Roll a new variation (Space)"><span className="roll-label">Roll</span><span className="roll-key" aria-hidden="true">Space</span></button>
           <fieldset className="scope"><legend>Changes</legend>{scopeNames.map(([key, name, hint]) => <button key={key} className="btn" aria-pressed={scope[key]} title={hint} onClick={() => setScope(s => ({ ...s, [key]: !s[key] }))}>{name}</button>)}</fieldset>
@@ -315,12 +650,13 @@ export default function Studio() {
       </div>
       <aside className="tune" aria-label="Tune">
         <div className="tune-tabs" role="tablist" aria-label="Tune">{tabs.map(name => <button key={name} role="tab" id={`tab-${name}`} aria-controls={`panel-${name}`} aria-selected={tab === name} tabIndex={tab === name ? 0 : -1}
-          onKeyDown={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) { e.preventDefault(); const next = e.key === 'Home' ? 'shape' : e.key === 'End' ? 'frame' : tabs[(tabs.indexOf(name) + (e.key === 'ArrowRight' ? 1 : 2)) % 3]; end(); setTab(next); document.getElementById(`tab-${next}`)?.focus(); } }}
-          onClick={() => { end(); setTab(name); }}>{{ shape: 'Shape', color: 'Color', frame: 'Frame' }[name]}</button>)}</div>
+          onKeyDown={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) { e.preventDefault(); const next = e.key === 'Home' ? 'shape' : e.key === 'End' ? 'audio' : tabs[(tabs.indexOf(name) + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length]; end(); setTab(next); document.getElementById(`tab-${next}`)?.focus(); } }}
+          onClick={() => { end(); setTab(name); }}>{{ shape: 'Shape', color: 'Color', frame: 'Frame', audio: 'Live' }[name]}{name === 'audio' && (audioSource !== 'off' || motionSource !== 'off') && <i className="audio-dot" aria-hidden="true"/>}</button>)}</div>
         <div className="tune-body" role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
           {tab === 'shape' && <ShapeControls {...history} locks={locks} setLocks={setLocks} busy={busy} onMessage={setStatus}/>}
           {tab === 'color' && <ColorControls {...history} locks={locks} setLocks={setLocks} busy={busy} onMessage={setStatus} openPalettes={() => setDrawer('palettes')} pool={pool}/>}
           {tab === 'frame' && <FrameControls recipe={recipe} time={time} busy={busy} ready={ready} begin={begin} end={end} onSeek={seekTo} onFreeze={freeze} output={output} setOutput={setOutput} previewEdge={previewEdge} setPreviewEdge={setPreviewEdge} backend={backend} setBackend={next => dispatch({ type: 'selectBackend', backend: next })} actualBackend={rendererLabel(studio.renderer)}/>}
+          {tab === 'audio' && <AudioControls source={audioSource} fileName={audioFileName} meter={audioMeter} routing={audioRouting} setRouting={setAudioRouting} motionSource={motionSource} motionMeter={motionMeter} motionStatus={motionStatus} motionStream={motionEngine.current?.stream ?? null} motionVideoEl={motionEngine.current?.videoElement ?? null} bgLocked={bgLocked} onToggleBgLock={toggleBgLock} onSelectVideoFile={f => { void selectVideoFile(f); }} cameraDevices={cameraDevices} cameraDeviceId={cameraDeviceId} onSelectCamera={id => { void selectMotionSource('webcam', id); }} motionSettings={motionSettings} setMotionSettings={setMotionSettings} onSelectMotion={k => { void selectMotionSource(k); }} videoMixMode={videoMixMode} setVideoMixMode={setVideoMixMode} videoMix={videoMix} setVideoMix={setVideoMix} ditherMode={ditherMode} setDitherMode={setDitherMode} morphEnabled={morphEnabled} setMorphEnabled={setMorphEnabled} morphTarget={morphTarget} onNewMorphTarget={newMorphTarget} chromaOverdrive={chromaOverdrive} setChromaOverdrive={setChromaOverdrive} sedimentMode={sedimentMode} setSedimentMode={setSedimentMode} sediment={sediment} setSediment={setSediment} onCleaveSediment={cleaveSediment} songForm={songFormMeter} choreography={choreography} setChoreography={setChoreography} onPhraseReset={triggerPhraseReset} busy={busy} onSelectSource={selectAudioSource} onSelectFile={selectAudioFile} onStrike={triggerStrike}/>}
         </div>
         <SiteCredit palette={recipe.palette}/>
       </aside>

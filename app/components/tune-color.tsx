@@ -4,6 +4,7 @@ import { allPresets, GENERATOR_VERSION, type PaletteSize, type Recipe } from '..
 import { applyPalette, explore, type Locks } from '../../src/workbench/exploration';
 import { completePalette, palettePresets, paletteVariant, type FiveColors, type PalettePreset } from '../../src/workbench/palettes';
 import { rotatePalette } from '../../src/workbench/color';
+import { forgeSignalPalette, signalGrammars, type SignalGrammar } from '../../src/workbench/palette-forge';
 import { HexField, Lock, fill } from './fields';
 import { Icon } from './icons';
 import { PaletteRail } from './palette-rail';
@@ -17,6 +18,7 @@ const roleNames = ['Ground', 'Accent', 'Ink', 'Body', 'Trace'];
 export function ColorControls({ recipe, setRecipe, busy, begin, end, locks, setLocks, onMessage, openPalettes, pool }: Props) {
   const [bank, setBank] = useState<{ id: string; colors: FiveColors }>({ id: recipe.id, colors: completePalette(recipe.palette) });
   const [hue, setHue] = useState({ base: recipe.palette, result: recipe.palette, degrees: 0 });
+  const [grammar, setGrammar] = useState<SignalGrammar>('radioactive-stock');
   const aligned = JSON.stringify(hue.result) === JSON.stringify(recipe.palette);
   const paletteLocked = recipe.palette.every((_, i) => locks.palette[i]);
   const matched = palettePresets.find(p => paletteVariant(p.colors, recipe.palette.length as PaletteSize).every((c, i) => c.toLowerCase() === recipe.palette[i].toLowerCase()));
@@ -66,6 +68,24 @@ export function ColorControls({ recipe, setRecipe, busy, begin, end, locks, setL
       </fieldset>
       <p className="hint">Every study uses all the colors you give it. Roles run ground, accent, ink, body, trace; fewer colors fold the later roles into the first ones.</p>
       <button className="btn btn-ghost" style={{ marginTop: 8, paddingLeft: 0 }} disabled={busy || paletteLocked} onClick={() => { end(); setRecipe(r => ({ ...r, palette: applyPalette(r.palette, allPresets.find(p => p.family === r.family)!.palette, locks.palette), review: 'candidate' })); }}>Restore study palette</button>
+    </section>
+    <section className="tune-section" aria-label="Signal palette forge">
+      <header>
+        <h2>Signal forge</h2>
+        <button className="btn" disabled={busy || paletteLocked} onClick={() => {
+          end();
+          const seed = crypto.getRandomValues(new Uint32Array(1))[0];
+          const forged = forgeSignalPalette(grammar, seed);
+          setRecipe(r => ({ ...r, review: 'candidate', palette: applyPalette(r.palette, forged, locks.palette) }));
+          onMessage(`Forged a ${signalGrammars.find(g => g.id === grammar)?.label.toLowerCase()} palette.`);
+        }}><Icon name="dice"/> Forge</button>
+      </header>
+      <label className="field-row">Grammar
+        <select className="select" aria-label="Signal palette grammar" value={grammar} disabled={busy} onChange={e => setGrammar(e.target.value as SignalGrammar)}>
+          {signalGrammars.map(g => <option key={g.id} value={g.id}>{g.label}</option>)}
+        </select>
+      </label>
+      <p className="hint">{signalGrammars.find(g => g.id === grammar)?.note}</p>
     </section>
   </>;
 }

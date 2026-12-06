@@ -58,6 +58,9 @@ yarn-error.log*
 .npmrc
 .netrc
 *.bundle
+/native/target
+/native/.local
+/*.webm
 
 # Rebuilt research harness
 /public/synthesis-lab/
