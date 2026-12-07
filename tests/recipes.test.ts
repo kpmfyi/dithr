@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { patternFamilies, rasterFamilies, matterFamilies, logicFamilies, isKit, mechanismFamilies, isMechanism, synthesisFamilies, isSynthesis, presets, allPresets, deprecatedPresets, damageFamilies, entropyFamilies, intricacyFamilies, isIntricacy, isEntropy, isCrisp, isDamage, isPixelSorter, isDeparture, parseRecipe, serializeRecipe, validateRecipe, variation, families } from '../src/seedbank/recipes.ts';
+import { patternFamilies, rasterFamilies, matterFamilies, logicFamilies, aleatoryFamilies, transientFamilies, presenceFamilies, projectionFamilies, isKit, mechanismFamilies, isMechanism, synthesisFamilies, isSynthesis, presets, allPresets, deprecatedPresets, damageFamilies, entropyFamilies, intricacyFamilies, isIntricacy, isEntropy, isCrisp, isDamage, isPixelSorter, isDeparture, parseRecipe, serializeRecipe, validateRecipe, variation, families } from '../src/seedbank/recipes.ts';
 
 test('all catalog recipes survive export and reopen with every rendering input intact', () => {
   for (const recipe of allPresets) {
@@ -64,8 +64,12 @@ test('one hundred sharp studies lead with the ten endorsed studies; old recipes 
   assert.deepEqual(presets.slice(60, 70).map(r => r.family), [...patternFamilies]);
   assert.deepEqual(presets.slice(70, 80).map(r => r.family), [...rasterFamilies]);
   assert.deepEqual(presets.slice(80, 90).map(r => r.family), [...matterFamilies]);
-  assert.deepEqual(presets.slice(90).map(r => r.family), [...logicFamilies]);
-  assert.equal(presets.length, 100); assert.equal(deprecatedPresets.length, 15); assert.equal(allPresets.length, 115);
+  assert.deepEqual(presets.slice(90, 100).map(r => r.family), [...logicFamilies]);
+  assert.deepEqual(presets.slice(100, 110).map(r => r.family), [...aleatoryFamilies]);
+  assert.deepEqual(presets.slice(110, 120).map(r => r.family), [...transientFamilies]);
+  assert.deepEqual(presets.slice(120, 130).map(r => r.family), [...presenceFamilies]);
+  assert.deepEqual(presets.slice(130).map(r => r.family), [...projectionFamilies]);
+  assert.equal(presets.length, 140); assert.equal(deprecatedPresets.length, 15); assert.equal(allPresets.length, 155);
   presets.forEach((r, i) => assert.equal(Number(families[r.family].number), i + 1, r.family));
   assert.ok(presets.every(r => isCrisp(r.family)));
   assert.ok(deprecatedPresets.every(r => !isCrisp(r.family)));

@@ -89,7 +89,10 @@ export function ExportDrawer({ recipe, output, setOutput, busy, ready, onStill, 
         <p className="hint">Recording plays the study in real time, so keep this tab visible. Slow devices record fewer distinct frames. The studies never repeat, so clips do not loop seamlessly.</p>
         <div className="export-row">
           {record.phase === 'idle' ? <button className="btn btn-fill" disabled={blocked || !ready || !videoFormat} onClick={() => onRecord(seconds, fps)}>Record {seconds} s video</button>
-            : <><button className="btn" onClick={onCancelRecord}>Stop</button><span className="hint" style={{ margin: 0 }}>{record.phase === 'recording' ? `Recording ${Math.round(record.progress * 100)}%` : 'Finishing the file…'}</span></>}
+            : record.phase === 'recording'
+              ? <><button className="btn" onClick={onCancelRecord}>Stop</button><span className="hint" style={{ margin: 0 }}>Recording {Math.round(record.progress * 100)}%</span></>
+              // The capture is complete; stopping now would only discard a finished clip.
+              : <span className="hint" style={{ margin: 0 }}>Finishing the file…</span>}
         </div>
         {record.phase !== 'idle' && <div className="progress" role="progressbar" aria-valuenow={Math.round(record.progress * 100)} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${record.progress * 100}%` }}/></div>}
       </section>
@@ -99,6 +102,7 @@ export function ExportDrawer({ recipe, output, setOutput, busy, ready, onStill, 
         <h3>Runnable project</h3>
         <p className="hint" style={{ marginTop: 0 }}>A ZIP with an HTML page, a bundled runtime, a React component, TypeScript sources, your exact recipe and the dependency license. No CDN or install needed; serve the folder over HTTP.</p>
         <label className="check"><input type="checkbox" checked={output.animate} disabled={blocked} onChange={e => setOutput({ ...output, animate: e.target.checked })}/> Animate on load (paused for reduced motion)</label>
+        <label className="check"><input type="checkbox" checked={!!output.audioReactive} disabled={blocked} onChange={e => setOutput({ ...output, audioReactive: e.target.checked })}/> Include live Web Audio visualizer bridge</label>
         <label className="field-row">Renderer<select className="select" aria-label="Export renderer" value={output.backend} disabled={blocked} onChange={e => setOutput({ ...output, backend: e.target.value as OutputSettings['backend'] })}><option value="auto">Automatic</option><option value="webgl2">WebGL2</option><option value="webgpu">WebGPU only</option></select></label>
         <div className="export-row"><button className="btn btn-fill" onClick={bundle} disabled={blocked}><Icon name="download"/> {packing ? 'Preparing files…' : 'Download code + source'}</button></div>
         <p className="hint">These are feedback shaders: they need the included multipass runtime, not just a fragment shader.</p>

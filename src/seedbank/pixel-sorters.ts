@@ -1,5 +1,5 @@
 import { pigmentRoles } from './palette';
-import { HalfFloatType, NearestFilter, NoColorSpace, RenderTarget, Vector2, Vector4 } from 'three';
+import { DataTexture, HalfFloatType, NearestFilter, NoColorSpace, RenderTarget, Vector2, Vector4 } from 'three';
 import { MeshBasicNodeMaterial, QuadMesh, type Node, type WebGPURenderer } from 'three/webgpu';
 import type { PixelSorterFamily } from './recipes';
 import { createLcdEvolution } from './lcd-evolution';
@@ -12,6 +12,10 @@ type Inputs = {
   seed: ScalarUniform; scale: ScalarUniform; speed: ScalarUniform;
   intensity: ScalarUniform; detail: ScalarUniform; aspect: ScalarUniform;
   colors: ReturnType<typeof uniform<'vec3'>>[];
+  audio?: ReturnType<typeof uniform<'vec4'>>;
+  spectrum?: DataTexture;
+  pointer?: ReturnType<typeof uniform<'vec4'>>;
+  pointerActive?: ScalarUniform;
 };
 
 function hash(p: Point): Scalar {
@@ -40,6 +44,10 @@ export function createPixelSorter(u: Inputs, family: PixelSorterFamily) {
   const drift = uniform(new Vector4()), warp = uniform(new Vector4());
   const birthA = uniform(new Vector4()), birthB = uniform(new Vector4());
   const birthShapeA = uniform(new Vector4()), birthShapeB = uniform(new Vector4());
+  const audio = u.audio ?? uniform(new Vector4());
+  const pointer = u.pointer ?? uniform(new Vector4(.5, .5, 0, 0));
+  const pointerActive = u.pointerActive ?? uniform(0);
+  const specNode = u.spectrum ? texture(u.spectrum) : null;
   let evolutionSeed = -1;
   let evolution = createLcdEvolution(0);
   const targets = [0, 1].map(() => new RenderTarget(384, 384, {
@@ -128,6 +136,11 @@ export function createPixelSorter(u: Inputs, family: PixelSorterFamily) {
       const release = smoothstep(.28, .68, slip).mul(2).sub(1);
       velocity = vec2(release.mul(3.7), release.mul(2.4).add(bend.sub(.5)));
     }
+    const rowSpec = specNode ? specNode.sample(vec2(st.y, .5)).r : float(0);
+    const pDelta = st.sub(pointer.xy).mul(vec2(u.aspect, 1));
+    const pFoot = float(1).sub(smoothstep(.02, .22, pDelta.length())).mul(pointerActive);
+    velocity = velocity.mul(float(1).add(audio.x.mul(.85)).add(audio.w.mul(1.2)).add(rowSpec.mul(.9)))
+      .add(pointer.zw.mul(16).mul(pFoot));
     const carriedSample = previous.sample(bounded(st.sub(floor(velocity.add(.5)).div(dimensions))));
     const carried = mix(carriedSample, carriedSample.zwzw, boundary);
     const transport = cross ? .52 : curl ? .58 : rain ? .62 : .5;

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { resolve, relative, join } from 'node:path';
-import { presets, deprecatedPresets, isMechanism, isSynthesis, isIntricacy, isDamage, isEntropy, isKit, isPattern, isRaster, isLogic, families, isPixelSorter, isDeparture, GENERATOR_VERSION, serializeRecipe } from '../src/seedbank/recipes.ts';
+import { presets, deprecatedPresets, isMechanism, isSynthesis, isIntricacy, isDamage, isEntropy, isKit, isPattern, isRaster, isLogic, isAleatory, isTransient, isPresence, isProjection, families, isPixelSorter, isDeparture, GENERATOR_VERSION, serializeRecipe } from '../src/seedbank/recipes.ts';
 import { series } from '../src/workbench/series.ts';
 
 // Publish only technically complete evidence that matches the exact recipe and source.
@@ -20,7 +20,7 @@ const intricacyEvidence = resolve(process.argv[8] || 'artifacts/intricacy-01-web
 const mechanismEvidence = resolve(process.argv[10] || 'artifacts/mechanism-02-webgl2');
 const synthesisEvidence = resolve(process.argv[9] || 'artifacts/synthesis-05-webgl2');
 // Studies 61–100 are rendered one series per batch run.
-const kitEvidence = family => resolve(isPattern(family) ? 'artifacts/pattern-01-webgl2' : isRaster(family) ? 'artifacts/raster-01-webgl2' : isLogic(family) ? 'artifacts/logic-01-webgl2' : 'artifacts/matter-01-webgl2');
+const kitEvidence = family => resolve(isPattern(family) ? 'artifacts/pattern-01-webgl2' : isRaster(family) ? 'artifacts/raster-01-webgl2' : isLogic(family) ? 'artifacts/logic-01-webgl2' : isAleatory(family) ? 'artifacts/aleatory-01-webgl2' : isTransient(family) ? 'artifacts/transient-01-webgl2' : isPresence(family) ? 'artifacts/presence-01-webgl2' : isProjection(family) ? 'artifacts/projection-01-webgl2' : 'artifacts/matter-01-webgl2');
 const hash = data => createHash('sha256').update(data).digest('hex');
 await mkdir('catalog/recipes', { recursive: true });
 await mkdir('public/previews', { recursive: true });

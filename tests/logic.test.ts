@@ -64,7 +64,7 @@ test('the stutter counter advances by exactly one frame per frame across its wra
 test('logic recipes are the ten studies 91–100, ship five-colour palettes and require generator 1.9.0', () => {
   assert.equal(logicPresets.length, 10);
   assert.deepEqual(logicPresets.map(r => r.family), [...logicFamilies]);
-  assert.deepEqual(presets.slice(90).map(r => r.family), [...logicFamilies]);
+  assert.deepEqual(presets.slice(90, 100).map(r => r.family), [...logicFamilies]);
   for (const recipe of logicPresets) {
     assert.ok(families[recipe.family]);
     assert.equal(Number(families[recipe.family].number) >= 91 && Number(families[recipe.family].number) <= 100, true);
