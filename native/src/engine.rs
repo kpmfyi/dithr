@@ -397,7 +397,7 @@ impl RenderEngine {
             player_mask_rect: [0.0; 4],
             player_mask_meta: [1.0, 0.0, 0.0, 0.0],
             player_mask_audio: [0.0; 4],
-            player_mask_morph: [0.0, 1.0, 0.0, 0.0],
+            player_mask_morph: [0.0, 1.0, 0.0, 1.0],
             sim_buf,
             comp_buf,
             sim_layout,

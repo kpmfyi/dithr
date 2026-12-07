@@ -64,7 +64,9 @@ func runTap() async -> Never {
         // Minimal video footprint since we only consume .audio sample buffers
         config.width = 2
         config.height = 2
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        config.showsCursor = false
+        config.queueDepth = 3
+        config.minimumFrameInterval = CMTime(value: 10, timescale: 1)
 
         let output = AudioTapOutput()
         let stream = SCStream(filter: filter, configuration: config, delegate: output)

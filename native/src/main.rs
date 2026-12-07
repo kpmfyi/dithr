@@ -1,23 +1,19 @@
-mod audio;
-mod engine;
-mod exporter;
-mod live_audio;
-mod lyrics;
 mod mac_menu;
-mod palette;
-mod sampler;
-mod signal_bus;
-mod song_map;
-mod studies;
 mod ui;
+
+use dithr_native::{
+    audio, engine, exporter, live_audio, lyrics, palette, recipe, sampler, signal_bus, studies,
+};
 
 use audio::{AudioEngine, AudioFrame, SongPhase};
 use engine::RenderEngine;
-use live_audio::{NowPlayingMonitor, SystemAudioTap};
+use live_audio::{LiveTransportCommand, NowPlayingMonitor, SystemAudioTap};
 use mac_menu::{drain_menu_actions, install_macos_menu_bar, MenuAction};
 use palette::{load_catalog, PalettePreset};
+use recipe::{AppPreferences, NativeRecipe};
 use sampler::MusicPlayer;
 use signal_bus::SignalBus;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use studies::{study_info, STUDY_COUNT, SUBMODULE_COUNT};
@@ -82,20 +78,27 @@ struct NativeApp {
     system_tap: SystemAudioTap,
     now_playing: NowPlayingMonitor,
     live_lyrics_slot: Arc<Mutex<Option<(String, Vec<lyrics::LyricLine>)>>>,
+    export_status_slot: Arc<Mutex<Option<(String, bool)>>>,
+    export_progress: Option<(String, Arc<AtomicU32>)>,
+    export_banner_until: Option<Instant>,
     last_live_query: String,
     prev_mask_mode: u32,
     active_mask_mode: u32,
     mask_morph_t: f32,
     last_always_on_top: bool,
+    pointer_in_window: bool,
+    last_pointer_move: Instant,
+    last_live_seek_sent: Instant,
+    last_live_vol_sent: Instant,
 }
 
 impl NativeApp {
-    fn new(window: Arc<Window>) -> Self {
+    fn new(window: Arc<Window>, force_player: bool, force_live: bool) -> Self {
         let size = window.inner_size();
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(window.clone()).expect("create surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+            power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
@@ -126,12 +129,18 @@ impl NativeApp {
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode,
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
         let catalog = load_catalog();
-        let bus = SignalBus::new(&catalog);
+        let mut bus = SignalBus::new(&catalog);
+        let saved_prefs = AppPreferences::load();
+        let restored_mask = if let Some(ref prefs) = saved_prefs {
+            prefs.recipe.apply_to_bus(&mut bus)
+        } else {
+            0
+        };
         let engine = RenderEngine::new(&device, format, config.width, config.height, bus.pixel_scale);
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -145,10 +154,26 @@ impl NativeApp {
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
         let audio = AudioEngine::new();
         let player = MusicPlayer::new();
-        let ui_state = UiState::new(format!("{:?} · {}", info.backend, info.name));
+        let mut ui_state = UiState::new(format!("{:?} · {}", info.backend, info.name));
+        ui_state.player_mask_mode = restored_mask;
+        let mut want_live = force_live;
+        if let Some(ref prefs) = saved_prefs {
+            ui_state.shell_mode = if force_player || prefs.player_mode {
+                ShellMode::Player
+            } else {
+                ShellMode::Studio
+            };
+            ui_state.auto_hide_dock_live = prefs.auto_hide_dock_live;
+            ui_state.auto_shape_choreo = prefs.auto_shape_choreo;
+            ui_state.show_lyrics = prefs.show_lyrics;
+            ui_state.always_on_top = prefs.always_on_top;
+            want_live = want_live || prefs.live_audio_mode;
+        } else if force_player {
+            ui_state.shell_mode = ShellMode::Player;
+        }
         let now = Instant::now();
 
-        Self {
+        let mut app = Self {
             window,
             surface,
             config,
@@ -194,12 +219,58 @@ impl NativeApp {
             system_tap: SystemAudioTap::new(),
             now_playing: NowPlayingMonitor::new(),
             live_lyrics_slot: Arc::new(Mutex::new(None)),
+            export_status_slot: Arc::new(Mutex::new(None)),
+            export_progress: None,
+            export_banner_until: None,
             last_live_query: String::new(),
-            prev_mask_mode: 0,
-            active_mask_mode: 0,
+            prev_mask_mode: restored_mask,
+            active_mask_mode: restored_mask,
             mask_morph_t: 1.0,
             last_always_on_top: false,
+            pointer_in_window: false,
+            last_pointer_move: Instant::now(),
+            last_live_seek_sent: Instant::now() - std::time::Duration::from_secs(5),
+            last_live_vol_sent: Instant::now() - std::time::Duration::from_secs(5),
+        };
+        if want_live {
+            app.toggle_live_audio();
         }
+        app
+    }
+
+    fn save_preferences(&self) {
+        let prefs = AppPreferences {
+            recipe: NativeRecipe::from_bus(&self.bus, self.ui_state.player_mask_mode),
+            player_mode: self.ui_state.shell_mode == ShellMode::Player,
+            live_audio_mode: self.ui_state.live_audio_mode,
+            auto_hide_dock_live: self.ui_state.auto_hide_dock_live,
+            auto_shape_choreo: self.ui_state.auto_shape_choreo,
+            show_lyrics: self.ui_state.show_lyrics,
+            always_on_top: self.ui_state.always_on_top,
+        };
+        prefs.save();
+    }
+
+    fn dispatch_live_cmd(&mut self, cmd: LiveTransportCommand) {
+        match cmd {
+            LiveTransportCommand::Seek(_) => {
+                if self.last_live_seek_sent.elapsed().as_millis() < 160 {
+                    return;
+                }
+                self.last_live_seek_sent = Instant::now();
+            }
+            LiveTransportCommand::SetVolume(_) => {
+                if self.last_live_vol_sent.elapsed().as_millis() < 110 {
+                    return;
+                }
+                self.last_live_vol_sent = Instant::now();
+            }
+            LiveTransportCommand::PlayPause => {
+                self.ui_state.live_is_playing = !self.ui_state.live_is_playing;
+            }
+            LiveTransportCommand::PrevTrack | LiveTransportCommand::NextTrack => {}
+        }
+        self.now_playing.send_command(cmd);
     }
 
     fn toggle_live_audio(&mut self) {
@@ -207,7 +278,13 @@ impl NativeApp {
             self.ui_state.live_audio_mode = false;
             self.system_tap.stop();
             self.now_playing.set_enabled(false);
+            self.ui_state.live_app_name.clear();
+            self.ui_state.live_artist.clear();
+            self.ui_state.live_title.clear();
             self.ui_state.live_track_title.clear();
+            self.ui_state.live_is_playing = false;
+            self.ui_state.live_pos_sec = 0.0;
+            self.ui_state.live_dur_sec = 0.0;
             self.ui_state.live_lyrics.clear();
             self.last_live_query.clear();
             self.bus.status_toast = "Live System Audio stopped".into();
@@ -217,7 +294,7 @@ impl NativeApp {
                 Ok(()) => {
                     self.ui_state.live_audio_mode = true;
                     self.now_playing.set_enabled(true);
-                    self.bus.status_toast = "Live System Audio active (Spotify / Music / DAW)".into();
+                    self.bus.status_toast = "Live System Audio active (Apple Music / Spotify / DAW)".into();
                 }
                 Err(e) => {
                     // Graceful fallback to CoreAudio input device (BlackHole / Loopback / Mic)
@@ -231,73 +308,91 @@ impl NativeApp {
     }
 
     fn trigger_export(&mut self, w: u32, h: u32, ps: u32, suffix: &'static str, transparent_alpha: bool) {
-        if self.player.track_path.is_empty() {
-            self.bus.status_toast = "Load an audio track first (⌘O or drop file) to export video".into();
-            return;
-        }
         let src = self.player.track_path.clone();
+        let has_track = !src.is_empty();
         let sid = study_info(self.bus.study_idx).shader_id;
+        let study_slug: String = study_info(self.bus.study_idx)
+            .name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
         let mask_opt = if self.ui_state.shell_mode == ShellMode::Player || transparent_alpha {
             Some(self.ui_state.player_mask_mode)
         } else {
             None
         };
         let ext = if transparent_alpha { "mov" } else { "mp4" };
-        let default_name = format!(
-            "{}-dithr-{}.{}",
+        let stem = if has_track {
             std::path::Path::new(&src)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("dithr"),
-            suffix,
-            ext
-        );
+                .unwrap_or("dithr")
+                .to_string()
+        } else {
+            format!("dithr-{study_slug}")
+        };
+        let default_name = format!("{stem}-{suffix}.{ext}");
+        let prompt = if has_track {
+            format!("Export Dithr {suffix} Video with Audio")
+        } else {
+            format!("Export Dithr {suffix} (12s Visual Loop)")
+        };
+
+        let Some(mut dst) = mac_menu::show_save_panel(&prompt, &default_name) else {
+            self.bus.status_toast = "Export cancelled".into();
+            return;
+        };
+        let dot_ext = format!(".{ext}");
+        if !dst.ends_with(&dot_ext) {
+            dst.push_str(&dot_ext);
+        }
+
         let opts = exporter::ExportOptions {
             width: w,
             height: h,
             fps: 60,
             pixel_scale: ps,
-            max_secs: None,
+            max_secs: if has_track { None } else { Some(12.0) },
             force_study_shader_id: Some(sid),
             player_mask_mode: mask_opt,
             player_reactivity: self.bus.player_reactivity,
             transparent_alpha,
             locked_palette: Some(self.bus.palette_colors.clone()),
             auto_choreo: self.ui_state.auto_shape_choreo && mask_opt.is_some(),
-            burn_lyrics: self.ui_state.show_lyrics && !transparent_alpha,
+            burn_lyrics: has_track && self.ui_state.show_lyrics && !transparent_alpha,
         };
-        self.bus.status_toast = format!("Choose destination for {suffix} export…");
+
+        let short_name = std::path::Path::new(&dst)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&default_name)
+            .to_string();
+        let start_msg = format!("Exporting {short_name}… 0%");
+        self.bus.status_toast = start_msg.clone();
+        self.ui_state.export_status_banner = start_msg;
+        self.export_banner_until = None;
+        let pct_counter = Arc::new(AtomicU32::new(0));
+        self.export_progress = Some((short_name.clone(), Arc::clone(&pct_counter)));
+
+        let status_slot = Arc::clone(&self.export_status_slot);
         std::thread::spawn(move || {
-            let script = format!(
-                r#"POSIX path of (choose file name with prompt "Export Dithr {} Video with Audio" default name "{}")"#,
-                suffix,
-                default_name.replace('"', "")
-            );
-            if let Ok(out) = std::process::Command::new("/usr/bin/osascript")
-                .args(["-e", &script])
-                .output()
-            {
-                if out.status.success() {
-                    let mut dst = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !dst.is_empty() {
-                        let dot_ext = format!(".{ext}");
-                        if !dst.ends_with(&dot_ext) {
-                            dst.push_str(&dot_ext);
-                        }
-                        eprintln!("[dithr-export] Starting {w}x{h}60 ({suffix}) export -> {dst}");
-                        match exporter::export_video(&src, &dst, &opts) {
-                            Ok(msg) => {
-                                eprintln!("[dithr-export] {msg}");
-                                let notify = format!(
-                                    r#"display notification "{}" with title "Dithr Export Complete""#,
-                                    dst.replace('"', "")
-                                );
-                                let _ = std::process::Command::new("/usr/bin/osascript")
-                                    .args(["-e", &notify])
-                                    .status();
-                            }
-                            Err(e) => eprintln!("[dithr-export] error: {e}"),
-                        }
+            eprintln!("[dithr-export] Starting {w}x{h}60 ({suffix}) export -> {dst}");
+            match exporter::export_video_with_progress(&src, &dst, &opts, Some(pct_counter)) {
+                Ok(msg) => {
+                    eprintln!("[dithr-export] {msg}");
+                    if let Ok(mut g) = status_slot.lock() {
+                        *g = Some((format!("Exported {short_name}"), true));
+                    }
+                    // Reveal the exported file in Finder so it's immediately easy to find
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .args(["-R", &dst])
+                        .status();
+                }
+                Err(e) => {
+                    eprintln!("[dithr-export] error: {e}");
+                    if let Ok(mut g) = status_slot.lock() {
+                        *g = Some((format!("Export error: {e}"), true));
                     }
                 }
             }
@@ -470,11 +565,17 @@ impl NativeApp {
         for act in drain_menu_actions() {
             match act {
                 MenuAction::PlayPause => {
-                    let p = self.player.is_playing();
-                    self.player.set_playing(!p);
+                    if self.ui_state.live_audio_mode {
+                        self.dispatch_live_cmd(LiveTransportCommand::PlayPause);
+                    } else {
+                        let p = self.player.is_playing();
+                        self.player.set_playing(!p);
+                    }
                 }
                 MenuAction::PrevTrack => {
-                    if !self.ui_state.playlist.is_empty() {
+                    if self.ui_state.live_audio_mode {
+                        self.dispatch_live_cmd(LiveTransportCommand::PrevTrack);
+                    } else if !self.ui_state.playlist.is_empty() {
                         let cur = self.ui_state.playlist_idx.unwrap_or(0);
                         let prev = (cur + self.ui_state.playlist.len() - 1) % self.ui_state.playlist.len();
                         let path = self.ui_state.playlist[prev].clone();
@@ -487,7 +588,9 @@ impl NativeApp {
                     }
                 }
                 MenuAction::NextTrack => {
-                    if !self.ui_state.playlist.is_empty() {
+                    if self.ui_state.live_audio_mode {
+                        self.dispatch_live_cmd(LiveTransportCommand::NextTrack);
+                    } else if !self.ui_state.playlist.is_empty() {
                         let cur = self.ui_state.playlist_idx.unwrap_or(0);
                         let next = (cur + 1) % self.ui_state.playlist.len();
                         let path = self.ui_state.playlist[next].clone();
@@ -580,6 +683,36 @@ impl NativeApp {
 
         self.sync_shell_window();
 
+        if self.ui_state.open_track_picker_requested {
+            self.ui_state.open_track_picker_requested = false;
+            if let Some(chosen) = mac_menu::show_open_audio_panel() {
+                if let Ok(mut guard) = self.ui_state.pending_track_pick.lock() {
+                    *guard = Some(chosen);
+                }
+            }
+        }
+
+        if let Some((ref name, ref pct)) = self.export_progress {
+            let p = pct.load(Ordering::Relaxed);
+            self.ui_state.export_status_banner = format!("Exporting {name}… {p}%");
+        }
+        if let Ok(mut guard) = self.export_status_slot.try_lock() {
+            if let Some((msg, finished)) = guard.take() {
+                self.bus.status_toast = msg.clone();
+                self.ui_state.export_status_banner = msg;
+                if finished {
+                    self.export_progress = None;
+                    self.export_banner_until = Some(Instant::now() + std::time::Duration::from_secs(5));
+                }
+            }
+        }
+        if let Some(until) = self.export_banner_until {
+            if Instant::now() >= until {
+                self.ui_state.export_status_banner.clear();
+                self.export_banner_until = None;
+            }
+        }
+
         if self.ui_state.live_audio_toggle_requested {
             self.ui_state.live_audio_toggle_requested = false;
             self.toggle_live_audio();
@@ -599,7 +732,11 @@ impl NativeApp {
             self.window.set_fullscreen(fs);
         }
 
-        // Poll Live Now Playing (Spotify / Apple Music) & auto-fetch synced lyrics in background
+        if let Some(cmd) = self.ui_state.pending_live_cmd.take() {
+            self.dispatch_live_cmd(cmd);
+        }
+
+        // Poll Live Now Playing (Apple Music / Spotify) & auto-fetch synced lyrics in background
         if self.ui_state.live_audio_mode {
             if let Ok(mut guard) = self.live_lyrics_slot.try_lock() {
                 if let Some((_q, lines)) = guard.take() {
@@ -607,9 +744,16 @@ impl NativeApp {
                 }
             }
             if let Some(np) = self.now_playing.current() {
+                self.ui_state.live_app_name = np.app_display_name().to_string();
+                self.ui_state.live_artist = np.artist.clone();
+                self.ui_state.live_title = np.title.clone();
                 self.ui_state.live_track_title = np.display_title();
+                self.ui_state.live_is_playing = np.is_playing;
                 self.ui_state.live_pos_sec = np.interpolated_position();
                 self.ui_state.live_dur_sec = np.duration_sec;
+                if self.last_live_vol_sent.elapsed().as_millis() > 500 {
+                    self.ui_state.live_volume = np.volume;
+                }
                 let q = np.query_string();
                 if !q.is_empty() && q != self.last_live_query {
                     self.last_live_query = q.clone();
@@ -626,6 +770,19 @@ impl NativeApp {
                             }
                         }
                     });
+                }
+            } else {
+                self.ui_state.live_app_name.clear();
+                self.ui_state.live_artist.clear();
+                self.ui_state.live_title.clear();
+                self.ui_state.live_is_playing = false;
+                self.ui_state.live_pos_sec = 0.0;
+                self.ui_state.live_dur_sec = 0.0;
+                if let Some(err) = self.now_playing.last_error() {
+                    self.ui_state.live_track_title = err.clone();
+                    self.bus.status_toast = err;
+                } else {
+                    self.ui_state.live_track_title.clear();
                 }
             }
         }
@@ -791,6 +948,26 @@ impl NativeApp {
         }
 
         if self.ui_state.shell_mode == ShellMode::Player {
+            // Smoothly auto-hide Liquid Glass dock pills when HUD is open or when idle in Live Audio mode
+            let pointer_in_dock = self.pointer_in_window && self.ptr_y > 0.78;
+            let want_dock = if self.ui_state.player_controls_open || !self.ui_state.visible {
+                0.0_f32
+            } else if self.ui_state.live_audio_mode && self.ui_state.auto_hide_dock_live {
+                let idle_sec = self.last_pointer_move.elapsed().as_secs_f32();
+                if self.pointer_in_window && (idle_sec < 2.2 || pointer_in_dock) {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                1.0
+            };
+            let rate = if want_dock > self.ui_state.dock_alpha { 14.0 } else { 5.0 };
+            self.ui_state.dock_alpha += (want_dock - self.ui_state.dock_alpha) * (1.0 - (-dt * rate).exp());
+            if (want_dock - self.ui_state.dock_alpha).abs() < 0.004 {
+                self.ui_state.dock_alpha = want_dock;
+            }
+
             let sf = self.window.scale_factor() as f32;
             let sid = study_info(self.bus.study_idx).shader_id;
             // Encode `.25` fractional flag when Vinyl/CD shader is active (its grooves/label already
@@ -814,7 +991,7 @@ impl NativeApp {
                 self.prev_mask_mode as f32,
                 self.mask_morph_t,
                 0.0,
-                0.0,
+                self.ui_state.dock_alpha,
             ];
         }
 
@@ -885,16 +1062,19 @@ impl NativeApp {
         self.cpu_ms_accum += t0.elapsed().as_secs_f64() * 1000.0;
         self.fps_frames += 1;
         let since = self.fps_timer.elapsed().as_secs_f64();
-        if since >= 0.3 {
+        if since >= 0.5 {
             self.ui_state.fps = self.fps_frames as f64 / since;
             self.ui_state.cpu_ms = self.cpu_ms_accum / self.fps_frames as f64;
-            self.window.set_title(&format!(
-                "Dithr · {:02}/{} {} · {:.0} FPS",
-                self.bus.study_idx + 1,
-                STUDY_COUNT,
-                study_info(self.bus.study_idx).name,
-                self.ui_state.fps,
-            ));
+            // Avoid waking WindowServer with title bar updates in borderless Player mode
+            if self.ui_state.shell_mode == ShellMode::Studio {
+                self.window.set_title(&format!(
+                    "Dithr · {:02}/{} {} · {:.0} FPS",
+                    self.bus.study_idx + 1,
+                    STUDY_COUNT,
+                    study_info(self.bus.study_idx).name,
+                    self.ui_state.fps,
+                ));
+            }
             self.fps_timer = Instant::now();
             self.fps_frames = 0;
             self.cpu_ms_accum = 0.0;
@@ -902,8 +1082,18 @@ impl NativeApp {
     }
 }
 
+impl Drop for NativeApp {
+    fn drop(&mut self) {
+        self.save_preferences();
+    }
+}
+
 struct Launcher {
     app: Option<NativeApp>,
+    next_frame_at: Instant,
+    window_occluded: bool,
+    force_player: bool,
+    force_live: bool,
 }
 
 impl ApplicationHandler for Launcher {
@@ -915,12 +1105,30 @@ impl ApplicationHandler for Launcher {
                 .with_inner_size(LogicalSize::new(1440.0, 900.0));
             let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
             install_macos_menu_bar();
-            self.app = Some(NativeApp::new(win));
+            self.app = Some(NativeApp::new(win, self.force_player, self.force_live));
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(app) = self.app.as_mut() else { return };
+        // Track cursor presence/activity before egui consumes hover events so dock auto-hide stays responsive
+        match &event {
+            WindowEvent::CursorEntered { .. } => {
+                app.pointer_in_window = true;
+                app.last_pointer_move = Instant::now();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                app.pointer_in_window = false;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let sz = app.window.inner_size();
+                app.ptr_x = (position.x as f32 / sz.width.max(1) as f32).clamp(0.0, 1.0);
+                app.ptr_y = (position.y as f32 / sz.height.max(1) as f32).clamp(0.0, 1.0);
+                app.pointer_in_window = true;
+                app.last_pointer_move = Instant::now();
+            }
+            _ => {}
+        }
         if app.ui_state.visible {
             let resp = app.egui_state.on_window_event(&app.window, &event);
             if resp.consumed && !matches!(event, WindowEvent::Resized(_) | WindowEvent::RedrawRequested) {
@@ -928,13 +1136,19 @@ impl ApplicationHandler for Launcher {
             }
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(sz) => app.resize(sz.width, sz.height),
-            WindowEvent::CursorMoved { position, .. } => {
-                let sz = app.window.inner_size();
-                app.ptr_x = (position.x as f32 / sz.width.max(1) as f32).clamp(0.0, 1.0);
-                app.ptr_y = (position.y as f32 / sz.height.max(1) as f32).clamp(0.0, 1.0);
+            WindowEvent::CloseRequested => {
+                app.save_preferences();
+                event_loop.exit();
             }
+            WindowEvent::Occluded(occ) => {
+                self.window_occluded = occ;
+                if !occ {
+                    self.next_frame_at = Instant::now();
+                    app.window.request_redraw();
+                }
+            }
+            WindowEvent::Resized(sz) => app.resize(sz.width, sz.height),
+            WindowEvent::CursorMoved { .. } => {}
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 app.ptr_down = state == ElementState::Pressed;
                 if app.ptr_down
@@ -992,7 +1206,9 @@ impl ApplicationHandler for Launcher {
                             }
                         }
                         KeyCode::BracketLeft => {
-                            if !app.ui_state.playlist.is_empty() {
+                            if app.ui_state.live_audio_mode {
+                                app.dispatch_live_cmd(LiveTransportCommand::PrevTrack);
+                            } else if !app.ui_state.playlist.is_empty() {
                                 let cur = app.ui_state.playlist_idx.unwrap_or(0);
                                 let prev = (cur + app.ui_state.playlist.len() - 1) % app.ui_state.playlist.len();
                                 let path = app.ui_state.playlist[prev].clone();
@@ -1005,7 +1221,9 @@ impl ApplicationHandler for Launcher {
                             }
                         }
                         KeyCode::BracketRight => {
-                            if !app.ui_state.playlist.is_empty() {
+                            if app.ui_state.live_audio_mode {
+                                app.dispatch_live_cmd(LiveTransportCommand::NextTrack);
+                            } else if !app.ui_state.playlist.is_empty() {
                                 let cur = app.ui_state.playlist_idx.unwrap_or(0);
                                 let next = (cur + 1) % app.ui_state.playlist.len();
                                 let path = app.ui_state.playlist[next].clone();
@@ -1041,9 +1259,17 @@ impl ApplicationHandler for Launcher {
                         KeyCode::KeyR => app.bus.role_shift = (app.bus.role_shift + 1) % 5,
                         KeyCode::KeyV => app.toggle_vsync(),
                         KeyCode::KeyF => app.ui_state.toggle_fullscreen_requested = true,
-                        KeyCode::Space => {
+                        KeyCode::KeyG => {
                             if let Some(idx) = app.bus.pick_next_taste_palette(&app.catalog) {
                                 app.ui_state.selected_palette_idx = idx;
+                            }
+                        }
+                        KeyCode::Space => {
+                            if app.ui_state.live_audio_mode {
+                                app.dispatch_live_cmd(LiveTransportCommand::PlayPause);
+                            } else {
+                                let p = app.player.is_playing();
+                                app.player.set_playing(!p);
                             }
                         }
                         KeyCode::Digit1 if app.ui_state.duel_active => {
@@ -1090,10 +1316,34 @@ impl ApplicationHandler for Launcher {
                     event_loop.exit();
                     return;
                 }
-                app.window.request_redraw();
+                if app.ui_state.vsync {
+                    // Pace cleanly to 60 FPS so ProMotion 120Hz laptops don't burn 2x GPU/CPU power
+                    self.next_frame_at = Instant::now() + std::time::Duration::from_micros(16_400);
+                } else {
+                    app.window.request_redraw();
+                }
             }
             _ => {}
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(app) = self.app.as_ref() else { return };
+        if self.window_occluded {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        if !app.ui_state.vsync {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            app.window.request_redraw();
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.next_frame_at {
+            app.window.request_redraw();
+            self.next_frame_at = now + std::time::Duration::from_micros(16_400);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
     }
 }
 
@@ -1323,8 +1573,16 @@ fn main() {
         }
         return;
     }
+    let force_player = args.iter().any(|a| a == "--player");
+    let force_live = args.iter().any(|a| a == "--live");
     let event_loop = EventLoop::new().expect("create event loop");
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let mut launcher = Launcher { app: None };
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut launcher = Launcher {
+        app: None,
+        next_frame_at: Instant::now(),
+        window_occluded: false,
+        force_player,
+        force_live,
+    };
     event_loop.run_app(&mut launcher).expect("run event loop");
 }

@@ -17,7 +17,7 @@ struct CompParams {
     mask_meta: vec4<f32>,
     // (smoothed_bass, flow_phase, energy_tension, section_burst)
     mask_audio: vec4<f32>,
-    // (prev_mask_mode, morph_t [0..1], alpha_export [0 or 1], 0.0)
+    // (prev_mask_mode, morph_t [0..1], alpha_export [0 or 1], dock_alpha [0..1])
     mask_morph: vec4<f32>,
 };
 
@@ -873,15 +873,18 @@ fn render_liquid_glass_pill(p_pt: vec2<f32>, center: vec2<f32>, half_sz: vec2<f3
     // Subtle bottom internal caustic bounce (signature curved-lens Liquid Glass look!)
     let bot_caustic = pow(clamp(ny * 0.75 - 0.15, 0.0, 1.0), 2.4) * 0.11;
 
-    // 3. True 2D SDF gradient normal for razor-crisp directional crystal bevel rim
-    let eps = 0.9;
-    let gx = sd_round_box2(lp + vec2<f32>(eps, 0.0), half_sz, r) - d;
-    let gy = sd_round_box2(lp + vec2<f32>(0.0, eps), half_sz, r) - d;
-    let n2 = normalize(vec2<f32>(gx, gy) + vec2<f32>(0.0001, 0.0001));
-    let rim_band = 1.0 - smoothstep(0.0, 1.65, abs(d + 1.1));
-    let top_spec = pow(clamp(dot(-n2, normalize(vec2<f32>(-0.35, -0.94))), 0.0, 1.0), 1.4);
-    let bot_spec = pow(clamp(dot(-n2, normalize(vec2<f32>( 0.30,  0.95))), 0.0, 1.0), 2.0);
-    let rim_light = rim_band * (0.14 + 0.56 * top_spec + 0.24 * bot_spec);
+    // 3. True 2D SDF gradient normal for razor-crisp directional crystal bevel rim (only in the 1.7pt rim band!)
+    var rim_light = 0.0;
+    if (abs(d + 1.1) < 1.7) {
+        let eps = 0.9;
+        let gx = sd_round_box2(lp + vec2<f32>(eps, 0.0), half_sz, r) - d;
+        let gy = sd_round_box2(lp + vec2<f32>(0.0, eps), half_sz, r) - d;
+        let n2 = normalize(vec2<f32>(gx, gy) + vec2<f32>(0.0001, 0.0001));
+        let rim_band = 1.0 - smoothstep(0.0, 1.65, abs(d + 1.1));
+        let top_spec = pow(clamp(dot(-n2, normalize(vec2<f32>(-0.35, -0.94))), 0.0, 1.0), 1.4);
+        let bot_spec = pow(clamp(dot(-n2, normalize(vec2<f32>( 0.30,  0.95))), 0.0, 1.0), 2.0);
+        rim_light = rim_band * (0.14 + 0.56 * top_spec + 0.24 * bot_spec);
+    }
 
     // Subtle chromatic crystal dispersion tint on the bevel edge
     let rim_col = mix(vec3<f32>(0.96, 0.98, 1.0), pal_tint * 0.5 + vec3<f32>(0.65), 0.25 * (0.5 + 0.5 * nx));
@@ -900,27 +903,18 @@ fn render_liquid_glass_pill(p_pt: vec2<f32>, center: vec2<f32>, half_sz: vec2<f3
     return vec4<f32>(out_rgb, out_a);
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let ps = max(1u, u.pixel_scale);
-    let scale = max(1.0, u.mask_meta.x);
-    let full_sz_px = vec2<f32>(f32(u.size.x * ps), f32(u.size.y * ps));
-    let full_aspect = full_sz_px.x / max(full_sz_px.y, 1.0);
-    let body_h_px = u.mask_rect.y * 2.0 + 4.0 * scale;
-
-    let mask_mode = u32(floor(u.mask_meta.y + 0.02));
-    let mode_frac = fract(u.mask_meta.y);
-    let is_video_export = mode_frac >= 0.45;
-    let self_spinning_media = (mode_frac >= 0.15 && mode_frac < 0.45) || mode_frac >= 0.65;
-
-    // In Player mode, uniformly center & scale shader sampling onto the sculpture's mask_rect so
-    // Vinyl/CD spindle holes, Cassette sprockets, and all centered studies align 1:1 at every size!
-    // When Vinyl / CD Disc mask (mode 5) is active on any non-media shader, rotate the canvas smoothly
-    // like a spinning picture-disc LP!
-    var sample_px = in.pos.xy;
+fn sample_dithered_pixel(
+    pos_xy: vec2<f32>,
+    ps: u32,
+    full_sz_px: vec2<f32>,
+    body_h_px: f32,
+    mask_mode: u32,
+    self_spinning_media: bool,
+) -> vec3<f32> {
+    var sample_px = pos_xy;
     if (u.mask_rect.z > 0.5) {
         let fit_s = full_sz_px.y / max(body_h_px, 1.0);
-        var rel_px = (in.pos.xy - u.mask_rect.xy) * fit_s;
+        var rel_px = (pos_xy - u.mask_rect.xy) * fit_s;
         if (mask_mode == 5u && !self_spinning_media) {
             rel_px = rot2(rel_px, -u.mask_meta.z * 0.92);
         }
@@ -933,10 +927,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sig = clamp(state.r, 0.0, 1.0);
     let echo = clamp(state.g, 0.0, 1.0);
 
-    // Per-patch flat-grid texture grammar encoded in `state.b >= 2.0` for Patchwork quilts:
-    //   2=Bayer 4x4, 3=1-bit Threshold, 4=2x2 Checker Halftone,
-    //   5=Horizontal Print Hatch, 6=Vertical Curtain Hatch, 7=IGN Stipple
-    // Non-quilt studies (`state.b < 2.0`) use the global `u.dither_mode` unchanged.
     let is_quilt_px = state.b >= 1.9;
     var thresh: f32 = 0.5;
     if (is_quilt_px) {
@@ -944,18 +934,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (tex_mode == 0u) {
             thresh = bayer4(cell);
         } else if (tex_mode == 1u) {
-            thresh = 0.5; // Stark 1-bit editorial threshold
+            thresh = 0.5;
         } else if (tex_mode == 2u) {
-            // Crisp 2x2 Swiss checker halftone
             let chk = ((cell.x & 1u) ^ (cell.y & 1u));
             thresh = select(0.28, 0.72, chk == 1u);
         } else if (tex_mode == 3u) {
-            // Fine 4-px graduated horizontal print hatching
             let row4 = cell.y & 3u;
             var hm = array<f32, 4>(0.15, 0.65, 0.38, 0.85);
             thresh = hm[row4];
         } else if (tex_mode == 4u) {
-            // Fine 4-px graduated vertical curtain hatching
             let col4 = cell.x & 3u;
             var vm = array<f32, 4>(0.15, 0.65, 0.38, 0.85);
             thresh = vm[col4];
@@ -972,8 +959,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         thresh = ign(cell);
     }
 
-    // Pure flat discrete pixel grid: every cell quantizes cleanly via stationary per-patch
-    // dithering across all palette stops (zero per-pixel motion flashing!).
     let shift_f = select(0.0, clamp(state.a, 0.0, 0.90) * 5.0, state.a < 0.95);
     let s0 = u32(floor(shift_f));
     let s1 = s0 + 1u;
@@ -992,13 +977,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             out_col = mix(pick_pal(idx + s0 + 1u), pick_pal(idx + s1 + 1u), sf);
         }
     }
+    return out_col;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let ps = max(1u, u.pixel_scale);
+    let scale = max(1.0, u.mask_meta.x);
+    let full_sz_px = vec2<f32>(f32(u.size.x * ps), f32(u.size.y * ps));
+    let full_aspect = full_sz_px.x / max(full_sz_px.y, 1.0);
+    let body_h_px = u.mask_rect.y * 2.0 + 4.0 * scale;
+
+    let mask_mode = u32(floor(u.mask_meta.y + 0.02));
+    let mode_frac = fract(u.mask_meta.y);
+    let is_video_export = mode_frac >= 0.45;
+    let self_spinning_media = (mode_frac >= 0.15 && mode_frac < 0.45) || mode_frac >= 0.65;
 
     // Studio & Export mode: full-bleed opaque output
     if (u.mask_rect.z <= 0.5) {
+        let out_col = sample_dithered_pixel(in.pos.xy, ps, full_sz_px, body_h_px, mask_mode, self_spinning_media);
         return vec4<f32>(out_col, 1.0);
     }
 
-    // Player mode: clip active shader cleanly to the selected dynamic audio-driven silhouette
+    // Player mode: evaluate silhouette SDF once, then skip redundant texture, shadow, and rim passes
+    // on exterior/interior pixels for ~4x lower GPU power & heat with identical pixel output.
     let spill_t = u.mask_meta.z;
     let ev_id = u.mask_meta.w;
     let aud = u.mask_audio;
@@ -1007,30 +1009,38 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let body_h_pt = body_h_px / scale;
     let d = eval_player_mask(p_pt, half_pt, body_h_pt, full_aspect, mask_mode, spill_t, ev_id, aud);
 
-    // Soft Retina contact drop shadow beneath the clipped silhouette
-    let sd_sh = eval_player_mask(p_pt - vec2<f32>(0.0, 5.5), half_pt, body_h_pt, full_aspect, mask_mode, spill_t, ev_id, aud);
-    let shadow_a = exp(-max(sd_sh, 0.0) * 0.16) * 0.36 * smoothstep(22.0, 0.0, max(sd_sh, 0.0));
-
-    // Crisp subpixel Retina antialiasing along the perimeter
     let aa = 0.75 / scale;
     let inside = 1.0 - smoothstep(-aa, aa, d);
 
-    // Subtle surface-tension sheen around the perimeter — 100% pure unobstructed shader inside!
-    let edge_vig = 1.0 - 0.14 * smoothstep(-9.0, 0.0, d);
-    var body_col = out_col * edge_vig;
+    // Only evaluate contact drop shadow outside the opaque silhouette and within the 28pt shadow reach
+    var shadow_a = 0.0;
+    let need_shadow = inside < 0.999 && d < 28.0 && !(is_video_export && u.mask_morph.z > 0.5);
+    if (need_shadow) {
+        let sd_sh = eval_player_mask(p_pt - vec2<f32>(0.0, 5.5), half_pt, body_h_pt, full_aspect, mask_mode, spill_t, ev_id, aud);
+        shadow_a = exp(-max(sd_sh, 0.0) * 0.16) * 0.36 * smoothstep(22.0, 0.0, max(sd_sh, 0.0));
+    }
 
-    // True 2D SDF gradient normal so every shard, petal, louver, and droplet catches top-left light!
-    let eps = 1.25;
-    let gx = eval_player_mask(p_pt + vec2<f32>(eps, 0.0), half_pt, body_h_pt, full_aspect, mask_mode, spill_t, ev_id, aud) - d;
-    let gy = eval_player_mask(p_pt + vec2<f32>(0.0, eps), half_pt, body_h_pt, full_aspect, mask_mode, spill_t, ev_id, aud) - d;
-    let n2 = normalize(vec2<f32>(gx, gy) + vec2<f32>(0.0001, 0.0001));
-    let spec_dir = clamp(dot(-n2, normalize(vec2<f32>(-0.45, -0.89))), 0.0, 1.0);
-    let inner_rim = (1.0 - smoothstep(0.0, 1.6, abs(d + 1.5))) * (0.14 + 0.86 * pow(spec_dir, 1.6));
-    body_col = mix(body_col, vec3<f32>(0.98, 0.99, 1.0), inner_rim * 0.44);
+    var body_col = vec3<f32>(0.0);
+    if (inside > 0.001) {
+        let out_col = sample_dithered_pixel(in.pos.xy, ps, full_sz_px, body_h_px, mask_mode, self_spinning_media);
+        let edge_vig = 1.0 - 0.14 * smoothstep(-9.0, 0.0, d);
+        body_col = out_col * edge_vig;
 
-    // Crisp hairline dark outer contour for clean separation on both light and dark macOS wallpapers
-    let outer_hairline = smoothstep(-1.1, -0.1, d);
-    body_col = mix(body_col, vec3<f32>(0.04, 0.05, 0.07), outer_hairline * 0.56);
+        // Only evaluate 2D SDF gradient normal inside the 3.3pt specular rim band!
+        if (abs(d + 1.5) < 1.65) {
+            let eps = 1.25;
+            let gx = eval_player_mask(p_pt + vec2<f32>(eps, 0.0), half_pt, body_h_pt, full_aspect, mask_mode, spill_t, ev_id, aud) - d;
+            let gy = eval_player_mask(p_pt + vec2<f32>(0.0, eps), half_pt, body_h_pt, full_aspect, mask_mode, spill_t, ev_id, aud) - d;
+            let n2 = normalize(vec2<f32>(gx, gy) + vec2<f32>(0.0001, 0.0001));
+            let spec_dir = clamp(dot(-n2, normalize(vec2<f32>(-0.45, -0.89))), 0.0, 1.0);
+            let inner_rim = (1.0 - smoothstep(0.0, 1.6, abs(d + 1.5))) * (0.14 + 0.86 * pow(spec_dir, 1.6));
+            body_col = mix(body_col, vec3<f32>(0.98, 0.99, 1.0), inner_rim * 0.44);
+        }
+
+        // Crisp hairline dark outer contour for clean separation on both light and dark macOS wallpapers
+        let outer_hairline = smoothstep(-1.1, -0.1, d);
+        body_col = mix(body_col, vec3<f32>(0.04, 0.05, 0.07), outer_hairline * 0.56);
+    }
 
     // Clean Player-mode video export:
     // - `mask_morph.z > 0.5`: True transparent RGBA (ProRes 4444 alpha channel, un-premultiplied)
@@ -1055,8 +1065,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let win_w_pt = cx_pt * 2.0;
     let dock_cy = body_h_pt + 28.0;
 
-    // Only evaluate Liquid Glass pills in the lower dock band (zero cost over the main sculpture!)
-    if (p_scr.y > body_h_pt - 6.0 && p_scr.y < body_h_pt + 66.0) {
+    // Only evaluate Liquid Glass pills in the lower dock band when visible (zero cost over main sculpture!)
+    let dock_alpha = clamp(u.mask_morph.w, 0.0, 1.0);
+    if (dock_alpha > 0.005 && p_scr.y > body_h_pt - 6.0 && p_scr.y < body_h_pt + 66.0) {
+        let count = max(2u, min(5u, u.palette_count));
         let pal_tint = mix(pick_pal(count - 1u), pick_pal(count / 2u), 0.35);
         var glass = vec4<f32>(0.0);
         if (win_w_pt >= 360.0) {
@@ -1071,6 +1083,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let hw = min(win_w_pt * 0.44, 102.0);
             glass = render_liquid_glass_pill(p_scr, vec2<f32>(cx_pt, dock_cy), vec2<f32>(hw, 18.0), scale, pal_tint);
         }
+        glass = glass * dock_alpha;
         // Composite Liquid Glass pills cleanly over the sculpture/shadow
         out_rgb = glass.rgb + out_rgb * (1.0 - glass.a);
         out_a = glass.a + out_a * (1.0 - glass.a);

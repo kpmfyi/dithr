@@ -3,9 +3,11 @@ use crate::engine::RenderEngine;
 use crate::palette::load_catalog;
 use crate::sampler::{MusicPlayer, SAMPLE_RATE};
 use crate::signal_bus::SignalBus;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Curated non-media shapes for section-driven auto-choreography (skips Vinyl/Cassette).
@@ -74,20 +76,30 @@ impl Default for ExportOptions {
     }
 }
 
-fn find_ffmpeg() -> &'static str {
+fn find_ffmpeg() -> Option<&'static str> {
     for cand in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"] {
         if Command::new(cand).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-            return cand;
+            return Some(cand);
         }
     }
-    "ffmpeg"
+    None
 }
 
-/// Renders an audio track offline into H.264 MP4 (16:9, 1:1, 9:16) or true transparent ProRes 4444 MOV
-/// using headless Metal compute shaders, 4-stem dance physics, smooth SDF shape morphing,
-/// and optional synced kinetic lyric burn-in — muxing the original audio via ffmpeg.
+/// Renders an audio track (or 12s beat-synth loop when `track_path` is empty) offline into
+/// H.264 MP4 or true transparent ProRes 4444 MOV using headless Metal compute shaders.
 pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> Result<String, String> {
-    if !Path::new(track_path).exists() {
+    export_video_with_progress(track_path, out_path, opts, None)
+}
+
+/// Same as `export_video`, optionally updating `progress_pct` (0..=100) after each rendered frame.
+pub fn export_video_with_progress(
+    track_path: &str,
+    out_path: &str,
+    opts: &ExportOptions,
+    progress_pct: Option<Arc<AtomicU32>>,
+) -> Result<String, String> {
+    let has_track = !track_path.trim().is_empty();
+    if has_track && !Path::new(track_path).exists() {
         return Err(format!("Track not found: {track_path}"));
     }
     if let Some(parent) = Path::new(out_path).parent() {
@@ -100,23 +112,33 @@ pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> R
     let fps = opts.fps;
     let alpha_mode = opts.transparent_alpha && opts.player_mask_mode.is_some();
 
-    let mut player = MusicPlayer::new();
-    player.load_file(track_path, false)?;
-    let samples = player.decoded_samples();
-    let song_map = player.song_map.clone();
-    if samples.len() < 1024 || !song_map.is_ready() {
-        return Err("Track decoded empty or SongMap not ready".into());
-    }
-
-    let dur = match opts.max_secs {
-        Some(lim) if lim > 0.5 => song_map.duration_sec.min(lim),
-        _ => song_map.duration_sec,
+    let (samples, song_map, dur) = if has_track {
+        let mut player = MusicPlayer::new();
+        player.load_file(track_path, false)?;
+        let samples = player.decoded_samples();
+        let song_map = player.song_map.clone();
+        if samples.len() < 1024 || !song_map.is_ready() {
+            return Err("Track decoded empty or SongMap not ready".into());
+        }
+        let dur = match opts.max_secs {
+            Some(lim) if lim > 0.5 => song_map.duration_sec.min(lim),
+            _ => song_map.duration_sec,
+        };
+        (samples, song_map, dur)
+    } else {
+        let dur = opts.max_secs.unwrap_or(12.0).max(1.0);
+        (Vec::new(), crate::song_map::SongMap::default(), dur)
     };
     let total_frames = (dur * fps as f32).ceil() as u32;
 
-    // Optional synced lyrics ASS subtitle burn-in
-    let ass_tmp = std::path::PathBuf::from("/tmp/dithr_export_lyrics.ass");
-    let use_lyrics_filter = if opts.burn_lyrics && !song_map.lyric_lines.is_empty() && !alpha_mode {
+    // Optional synced lyrics ASS subtitle burn-in (unique per export, cleaned up on exit)
+    static ASS_SEQ: AtomicU64 = AtomicU64::new(1);
+    let ass_tmp = std::env::temp_dir().join(format!(
+        "dithr-export-lyrics-{}-{}.ass",
+        std::process::id(),
+        ASS_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let use_lyrics_filter = if has_track && opts.burn_lyrics && !song_map.lyric_lines.is_empty() && !alpha_mode {
         crate::lyrics::write_ass_subtitles(&song_map.lyric_lines, width, height, &ass_tmp).is_ok()
     } else {
         false
@@ -165,7 +187,7 @@ pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> R
             bus.auto_mood_palette = false;
             bus.snap_palette_once = true;
         }
-    } else {
+    } else if has_track {
         bus.auto_mood_palette = true;
         let mood = song_map.song_mood();
         bus.apply_song_mood(&mood, &catalog);
@@ -174,7 +196,7 @@ pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> R
         if let Some(idx) = crate::studies::STUDIES.iter().position(|s| s.shader_id == sid) {
             bus.study_idx = idx;
         }
-    } else {
+    } else if has_track {
         let first_lbl = song_map.section_label(0).to_string();
         bus.apply_song_journey(&first_lbl, 0);
     }
@@ -182,9 +204,14 @@ pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> R
 
     let mut engine = RenderEngine::new(&device, format, width, height, bus.pixel_scale);
     let mut audio = AudioEngine::new();
+    if !has_track {
+        audio.set_source(crate::audio::AudioSourceKind::BeatSynth);
+    }
 
-    // 2. Spawn ffmpeg encoding raw 60fps RGBA stdin + muxing original track audio
-    let ffmpeg = find_ffmpeg();
+    // 2. Spawn ffmpeg encoding raw 60fps RGBA stdin (+ optional track audio)
+    let ffmpeg = find_ffmpeg().ok_or_else(|| {
+        "ffmpeg not found — install via `brew install ffmpeg` to export MP4 or ProRes 4444 video".to_string()
+    })?;
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
         "-y",
@@ -193,43 +220,57 @@ pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> R
         "-s", &format!("{width}x{height}"),
         "-r", &format!("{fps}"),
         "-i", "pipe:0",
-        "-i", track_path,
-        "-t", &format!("{dur:.3}"),
-        "-map", "0:v:0",
-        "-map", "1:a:0?",
     ]);
+    if has_track {
+        cmd.args([
+            "-i", track_path,
+            "-t", &format!("{dur:.3}"),
+            "-map", "0:v:0",
+            "-map", "1:a:0?",
+        ]);
+    } else {
+        cmd.args(["-t", &format!("{dur:.3}"), "-map", "0:v:0"]);
+    }
     if use_lyrics_filter {
         let vf = format!("ass={}", ass_tmp.to_string_lossy());
         cmd.args(["-vf", &vf]);
     }
     if alpha_mode {
-        // ProRes 4444 with genuine 10-bit alpha channel (yuva444p10le) + uncompressed PCM audio
+        // ProRes 4444 with genuine 10-bit alpha channel (yuva444p10le)
         cmd.args([
             "-c:v", "prores_ks",
             "-profile:v", "4",
             "-vendor", "apl0",
             "-bits_per_mb", "8000",
             "-pix_fmt", "yuva444p10le",
-            "-c:a", "pcm_s16le",
-            "-shortest",
-            out_path,
         ]);
+        if has_track {
+            cmd.args(["-c:a", "pcm_s16le", "-shortest"]);
+        }
+        cmd.arg(out_path);
     } else {
         cmd.args([
             "-c:v", "libx264",
             "-preset", "fast",
             "-crf", "16",
             "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "256k",
-            "-shortest",
-            out_path,
         ]);
+        if has_track {
+            cmd.args(["-c:a", "aac", "-b:a", "256k", "-shortest"]);
+        }
+        cmd.arg(out_path);
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("Failed to launch {ffmpeg}: {e}"))?;
     let mut stdin = child.stdin.take().ok_or_else(|| "Failed to open ffmpeg stdin".to_string())?;
+    let stderr_handle = child.stderr.take().map(|mut se| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = se.read_to_string(&mut s);
+            s
+        })
+    });
 
     let t_start = Instant::now();
     let dt = 1.0 / fps as f32;
@@ -279,34 +320,39 @@ pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> R
 
     for f in 0..total_frames {
         let sec_pos = f as f32 * dt;
-        let sample_end = ((sec_pos * SAMPLE_RATE) as usize).min(samples.len());
-        let sample_start = sample_end.saturating_sub(1024);
-        pcm_win.fill(0.0);
-        let len = sample_end - sample_start;
-        pcm_win[1024 - len..].copy_from_slice(&samples[sample_start..sample_end]);
+        let af = if has_track {
+            let sample_end = ((sec_pos * SAMPLE_RATE) as usize).min(samples.len());
+            let sample_start = sample_end.saturating_sub(1024);
+            pcm_win.fill(0.0);
+            let len = sample_end - sample_start;
+            pcm_win[1024 - len..].copy_from_slice(&samples[sample_start..sample_end]);
 
-        let mut af = audio.sample_external_pcm(&pcm_win, dt, bus.audio_gain, 1.0);
-        let ms = song_map.sample_at(sec_pos, last_sec);
-        af.tension = ms.tension;
-        af.section_age = ms.section_age;
-        af.section_id = ms.section_id;
-        af.transition = ms.transition;
-        af.just_changed = ms.just_changed;
-        af.beat_pos = ms.beat_pos;
-        af.phase = if ms.transition > 0.35 {
-            SongPhase::Drop
-        } else if ms.tension > 0.62 {
-            SongPhase::Chorus
-        } else if ms.tension > 0.30 {
-            SongPhase::Build
+            let mut af = audio.sample_external_pcm(&pcm_win, dt, bus.audio_gain, 1.0);
+            let ms = song_map.sample_at(sec_pos, last_sec);
+            af.tension = ms.tension;
+            af.section_age = ms.section_age;
+            af.section_id = ms.section_id;
+            af.transition = ms.transition;
+            af.just_changed = ms.just_changed;
+            af.beat_pos = ms.beat_pos;
+            af.phase = if ms.transition > 0.35 {
+                SongPhase::Drop
+            } else if ms.tension > 0.62 {
+                SongPhase::Chorus
+            } else if ms.tension > 0.30 {
+                SongPhase::Build
+            } else {
+                SongPhase::Verse
+            };
+            if ms.just_changed && f > 0 && bus.song_journey {
+                let lbl = song_map.section_label(ms.section_id as usize).to_string();
+                bus.apply_song_journey(&lbl, ms.section_id);
+            }
+            last_sec = ms.section_id;
+            af
         } else {
-            SongPhase::Verse
+            audio.sample(dt, bus.audio_gain, 1.0)
         };
-        if ms.just_changed && f > 0 && bus.song_journey {
-            let lbl = song_map.section_label(ms.section_id as usize).to_string();
-            bus.apply_song_journey(&lbl, ms.section_id);
-        }
-        last_sec = ms.section_id;
 
         let signals = bus.evaluate(af, sim_time);
         sim_time += dt * signals.time_scale;
@@ -343,8 +389,12 @@ pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> R
                 spill_burst_cd = 1.4;
                 last_spill_phrase = cur_phrase;
                 if opts.auto_choreo {
-                    let lbl = song_map.section_label(ms.section_id as usize);
-                    let next_m = choreo_mask_for_section(lbl, ms.section_id, cur_mask);
+                    let lbl = if has_track {
+                        song_map.section_label(af.section_id as usize)
+                    } else {
+                        af.phase.label()
+                    };
+                    let next_m = choreo_mask_for_section(lbl, af.section_id, cur_mask);
                     if next_m != cur_mask {
                         prev_mask = cur_mask;
                         cur_mask = next_m;
@@ -358,7 +408,11 @@ pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> R
                 last_spill_phrase = cur_phrase;
                 // Also morph cleanly every 4-bar phrase in short/choreo exports so motion evolves!
                 if opts.auto_choreo && cur_phrase % 2 == 1 {
-                    let lbl = song_map.section_label(ms.section_id as usize);
+                    let lbl = if has_track {
+                        song_map.section_label(af.section_id as usize)
+                    } else {
+                        af.phase.label()
+                    };
                     let next_m = choreo_mask_for_section(lbl, cur_phrase, cur_mask);
                     if next_m != cur_mask {
                         prev_mask = cur_mask;
@@ -431,12 +485,31 @@ pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> R
             }
         }
         staging.unmap();
+        if let Some(ref pct) = progress_pct {
+            let p = (((f + 1) as u64 * 100) / (total_frames.max(1) as u64)).min(100) as u32;
+            pct.store(p, Ordering::Relaxed);
+        }
     }
 
     drop(stdin);
     let status = child.wait().map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+    if use_lyrics_filter {
+        let _ = std::fs::remove_file(&ass_tmp);
+    }
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     if !status.success() {
-        return Err(format!("ffmpeg exited with status {status}"));
+        let detail = stderr_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+            .unwrap_or_else(|| format!("exit status {status}"));
+        return Err(format!("ffmpeg failed: {detail}"));
+    }
+    if let Some(ref pct) = progress_pct {
+        pct.store(100, Ordering::Relaxed);
     }
     let elapsed = t_start.elapsed().as_secs_f32();
     let eff_fps = total_frames as f32 / elapsed.max(0.01);

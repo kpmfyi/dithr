@@ -6,12 +6,36 @@ NATIVE_DIR="$ROOT_DIR/native"
 OUT_APP="$NATIVE_DIR/target/release/Dithr.app"
 MACOS_DIR="$OUT_APP/Contents/MacOS"
 RES_DIR="$OUT_APP/Contents/Resources"
+ARCH="$(uname -m)"
+DEPLOY_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+MAKE_ZIP=0
 
-echo "[1/4] Building dithr-native (release)..."
-cargo build --release --offline --manifest-path "$NATIVE_DIR/Cargo.toml"
+for arg in "$@"; do
+  case "$arg" in
+    --zip) MAKE_ZIP=1 ;;
+    -h|--help)
+      echo "Usage: $0 [--zip]"
+      echo "  --zip   Also archive Dithr.app into native/target/release/Dithr-macos-${ARCH}.zip for sharing"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
 
-echo "[2/4] Building dithr-audiotap (ScreenCaptureKit helper)..."
-swiftc -O -module-cache-path /tmp/swift_modcache \
+CARGO_FLAGS=(--release --locked --manifest-path "$NATIVE_DIR/Cargo.toml")
+if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then
+  CARGO_FLAGS+=(--offline)
+fi
+
+echo "[1/4] Building dithr-native (release, macOS ${DEPLOY_TARGET}+, ${ARCH})..."
+MACOSX_DEPLOYMENT_TARGET="$DEPLOY_TARGET" cargo build "${CARGO_FLAGS[@]}"
+
+echo "[2/4] Building dithr-audiotap (ScreenCaptureKit helper, macOS ${DEPLOY_TARGET}+)..."
+swiftc -O -target "${ARCH}-apple-macosx${DEPLOY_TARGET}" \
+  -module-cache-path /tmp/swift_modcache \
   "$NATIVE_DIR/src/swift/dithr_audiotap.swift" \
   -framework ScreenCaptureKit \
   -framework CoreMedia \
@@ -100,7 +124,7 @@ with open(out_icns, "wb") as f:
     f.write(b"icns" + struct.pack(">I", 8 + len(chunks)) + bytes(chunks))
 PY
 
-echo "[4/4] Assembling $OUT_APP..."
+echo "[4/4] Assembling & signing $OUT_APP..."
 cp "$NATIVE_DIR/target/release/dithr-native" "$MACOS_DIR/dithr-native"
 cp "$NATIVE_DIR/target/release/dithr-audiotap" "$MACOS_DIR/dithr-audiotap"
 chmod +x "$MACOS_DIR/dithr-native" "$MACOS_DIR/dithr-audiotap"
@@ -135,7 +159,7 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
   <key>NSScreenCaptureUsageDescription</key>
   <string>Dithr uses ScreenCaptureKit audio-only capture to react to Spotify, Apple Music, and system audio.</string>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Dithr reads Now Playing track titles from Spotify and Apple Music to auto-sync lyrics.</string>
+  <string>Dithr reads Now Playing track titles and controls playback in Apple Music and Spotify.</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
@@ -153,4 +177,16 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+# Ad-hoc sign the helper and app bundle so Info.plist (NSAppleEventsUsageDescription,
+# NSScreenCaptureUsageDescription) is bound to studio.dithr.native for macOS TCC prompts.
+codesign --force --sign - "$MACOS_DIR/dithr-audiotap"
+codesign --force --deep --sign - "$OUT_APP"
+
 echo "Built $OUT_APP"
+
+if [[ "$MAKE_ZIP" == "1" ]]; then
+  OUT_ZIP="$NATIVE_DIR/target/release/Dithr-macos-${ARCH}.zip"
+  rm -f "$OUT_ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$OUT_APP" "$OUT_ZIP"
+  echo "Packaged shareable archive: $OUT_ZIP"
+fi

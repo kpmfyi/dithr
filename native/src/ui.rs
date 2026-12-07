@@ -61,12 +61,22 @@ pub struct UiState {
     pub lyrics_query_input: String,
     pub last_theme_accent: Option<egui::Color32>,
     pub pending_track_pick: Arc<Mutex<Option<String>>>,
+    pub open_track_picker_requested: bool,
+    pub export_status_banner: String,
     pub live_audio_mode: bool,
     pub live_audio_toggle_requested: bool,
+    pub live_app_name: String,
+    pub live_artist: String,
+    pub live_title: String,
     pub live_track_title: String,
+    pub live_is_playing: bool,
+    pub live_volume: f32,
     pub live_lyrics: Vec<crate::lyrics::LyricLine>,
     pub live_pos_sec: f32,
     pub live_dur_sec: f32,
+    pub pending_live_cmd: Option<crate::live_audio::LiveTransportCommand>,
+    pub auto_hide_dock_live: bool,
+    pub dock_alpha: f32,
     pub auto_shape_choreo: bool,
     pub show_lyrics: bool,
     pub always_on_top: bool,
@@ -108,12 +118,22 @@ impl UiState {
             lyrics_query_input: String::new(),
             last_theme_accent: None,
             pending_track_pick: Arc::new(Mutex::new(None)),
+            open_track_picker_requested: false,
+            export_status_banner: String::new(),
             live_audio_mode: false,
             live_audio_toggle_requested: false,
+            live_app_name: String::new(),
+            live_artist: String::new(),
+            live_title: String::new(),
             live_track_title: String::new(),
+            live_is_playing: false,
+            live_volume: 0.8,
             live_lyrics: Vec::new(),
             live_pos_sec: 0.0,
             live_dur_sec: 0.0,
+            pending_live_cmd: None,
+            auto_hide_dock_live: true,
+            dock_alpha: 1.0,
             auto_shape_choreo: true,
             show_lyrics: true,
             always_on_top: false,
@@ -137,24 +157,8 @@ impl UiState {
         }
     }
 
-    pub fn open_audio_file_picker(&self) {
-        let slot = Arc::clone(&self.pending_track_pick);
-        std::thread::spawn(move || {
-            let script = r#"POSIX path of (choose file with prompt "Select an audio track for Dithr" of type {"public.audio", "mp3", "wav", "m4a", "flac", "aiff", "ogg"})"#;
-            if let Ok(out) = std::process::Command::new("/usr/bin/osascript")
-                .args(["-e", script])
-                .output()
-            {
-                if out.status.success() {
-                    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !chosen.is_empty() {
-                        if let Ok(mut guard) = slot.lock() {
-                            *guard = Some(chosen);
-                        }
-                    }
-                }
-            }
-        });
+    pub fn open_audio_file_picker(&mut self) {
+        self.open_track_picker_requested = true;
     }
 
     pub fn deal_duel_pair(&mut self, bus: &mut SignalBus, catalog: &[PalettePreset]) {
@@ -817,9 +821,24 @@ pub fn draw_studio(
                             audio.song_form.manual_reset();
                             bus.on_section_transition();
                         }
-                        let playing = player.is_playing();
-                        if pill_button(ui, playing, if playing { "⏹ Stop" } else { "▶ Play" }, accent).clicked() {
-                            player.set_playing(!playing);
+                        let playing = if ui_state.live_audio_mode {
+                            ui_state.live_is_playing
+                        } else {
+                            player.is_playing()
+                        };
+                        let play_lbl = if ui_state.live_audio_mode {
+                            if playing { "⏸ Pause" } else { "▶ Play" }
+                        } else if playing {
+                            "⏹ Stop"
+                        } else {
+                            "▶ Play"
+                        };
+                        if pill_button(ui, playing, play_lbl, accent).clicked() {
+                            if ui_state.live_audio_mode {
+                                ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::PlayPause);
+                            } else {
+                                player.set_playing(!playing);
+                            }
                         }
                     });
                 });
@@ -887,16 +906,33 @@ fn draw_music_view(
     card(ui, |ui| {
         section_label(ui, "Audio Source");
         let mode = player.mode();
-        let playing = player.is_playing();
+        let playing = if ui_state.live_audio_mode {
+            ui_state.live_is_playing
+        } else {
+            player.is_playing()
+        };
         ui.horizontal_wrapped(|ui| {
-            if pill_button(ui, playing, if playing { "⏹ Pause" } else { "▶ Play" }, accent).clicked() {
-                player.set_playing(!playing);
+            if pill_button(ui, playing, if playing { "⏸ Pause" } else { "▶ Play" }, accent).clicked() {
+                if ui_state.live_audio_mode {
+                    ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::PlayPause);
+                } else {
+                    player.set_playing(!playing);
+                }
             }
-            if !player.track_path.is_empty() && pill_button(ui, mode == TrackMode::AudioFile, "Loaded Track", accent).clicked() {
+            if pill_button(ui, ui_state.live_audio_mode, "Live Audio (L)", egui::Color32::from_rgb(72, 214, 134)).clicked() {
+                ui_state.live_audio_toggle_requested = true;
+            }
+            if !player.track_path.is_empty() && pill_button(ui, !ui_state.live_audio_mode && mode == TrackMode::AudioFile, "Loaded Track", accent).clicked() {
+                if ui_state.live_audio_mode {
+                    ui_state.live_audio_toggle_requested = true;
+                }
                 player.set_mode(TrackMode::AudioFile);
                 player.set_playing(true);
             }
-            if pill_button(ui, mode == TrackMode::DemoGroove, "16-Bar Demo Arc", accent).clicked() {
+            if pill_button(ui, !ui_state.live_audio_mode && mode == TrackMode::DemoGroove, "16-Bar Demo Arc", accent).clicked() {
+                if ui_state.live_audio_mode {
+                    ui_state.live_audio_toggle_requested = true;
+                }
                 player.set_mode(TrackMode::DemoGroove);
                 player.set_playing(true);
             }
@@ -905,7 +941,20 @@ fn draw_music_view(
                 audio.set_source(next);
             }
         });
-        ui.label(egui::RichText::new(&player.status).size(10.5).color(egui::Color32::from_gray(150)));
+        if ui_state.live_audio_mode {
+            let np_lbl = if !ui_state.live_track_title.is_empty() {
+                if ui_state.live_app_name.is_empty() {
+                    format!("● LIVE · {}", ui_state.live_track_title)
+                } else {
+                    format!("● {} · {}", ui_state.live_app_name, ui_state.live_track_title)
+                }
+            } else {
+                "● LIVE · System Audio (Play Apple Music, Spotify, or any app)".to_string()
+            };
+            ui.label(egui::RichText::new(np_lbl).size(10.5).strong().color(egui::Color32::from_rgb(122, 232, 168)));
+        } else {
+            ui.label(egui::RichText::new(&player.status).size(10.5).color(egui::Color32::from_gray(150)));
+        }
         if player.song_map.is_ready() {
             let mood = player.song_map.song_mood();
             ui.label(
@@ -1462,7 +1511,7 @@ fn draw_color_view(
         draw_palette_rail(ui, &bus.palette_colors, ui.available_width(), 22.0);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("🎲 Taste Random (Space)").clicked() {
+            if ui.button("🎲 Taste Random (G)").clicked() {
                 if let Some(idx) = bus.pick_next_taste_palette(catalog) {
                     ui_state.selected_palette_idx = idx;
                 }
@@ -1471,7 +1520,7 @@ fn draw_color_view(
                 bus.role_shift = (bus.role_shift + 1) % 5;
             }
         });
-        ui.checkbox(&mut bus.editorial_palette_filter, "Editorial quality filter (skip muddy olive/low-contrast on Space)");
+        ui.checkbox(&mut bus.editorial_palette_filter, "Editorial quality filter (skip muddy olive/low-contrast on G)");
         ui.horizontal(|ui| {
             ui.checkbox(&mut bus.auto_mood_palette, "Auto-match palette to song key, BPM & lyrics");
             if player.song_map.is_ready() && ui.small_button("Match Now").clicked() {
@@ -1885,8 +1934,13 @@ fn draw_winamp_player(
 
     // 1. Resting Ambient Marquee + Kinetic Synced Lyrics + Hairline Timeline (when HUD is closed)
     if !ui_state.player_controls_open {
-        let mq_w = (screen.width() * 0.44).clamp(118.0, 220.0);
-        let mq_h = 25.0_f32;
+        let has_live_meta = ui_state.live_audio_mode && (!ui_state.live_title.is_empty() || !ui_state.live_artist.is_empty());
+        let mq_w = if has_live_meta {
+            (screen.width() * 0.62).clamp(176.0, 340.0)
+        } else {
+            (screen.width() * 0.44).clamp(118.0, 220.0)
+        };
+        let mq_h = if has_live_meta { 38.0_f32 } else { 25.0_f32 };
         let mq_x = (screen.width() - mq_w) * 0.5;
         let mq_y = (blob_h * 0.78).min(blob_h - mq_h - 14.0).max(24.0);
 
@@ -1939,36 +1993,86 @@ fn draw_winamp_player(
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(mq_w, mq_h), egui::Sense::hover());
                 let p = ui.painter();
 
-                p.rect_filled(rect, 12.5, egui::Color32::from_rgba_unmultiplied(10, 12, 16, 162));
+                let corner_r = if has_live_meta { 15.0 } else { 12.5 };
+                p.rect_filled(rect, corner_r, egui::Color32::from_rgba_unmultiplied(10, 12, 16, 174));
                 p.rect_stroke(
                     rect,
-                    12.5,
-                    egui::Stroke::new(0.75_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+                    corner_r,
+                    egui::Stroke::new(0.75_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
                     egui::StrokeKind::Inside,
                 );
 
-                let text_clip = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 10.0, rect.top() + 2.0),
-                    egui::pos2(rect.right() - 10.0, rect.bottom() - 6.0),
-                );
-                let cp = p.with_clip_rect(text_clip);
-                let font = egui::FontId::proportional(10.5);
-                let text_col = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240);
-                let g_single = cp.layout_no_wrap(raw_title.clone(), font.clone(), text_col);
-                let ty = text_clip.center().y - g_single.size().y * 0.5;
+                let paint_marquee_line = |clip: egui::Rect, text: &str, font: egui::FontId, col: egui::Color32, speed: f32| {
+                    let cp = p.with_clip_rect(clip);
+                    let g_single = cp.layout_no_wrap(text.to_string(), font.clone(), col);
+                    let ty = clip.center().y - g_single.size().y * 0.5;
+                    if g_single.size().x <= clip.width() {
+                        let tx = clip.center().x - g_single.size().x * 0.5;
+                        cp.galley(egui::pos2(tx, ty), g_single, egui::Color32::TRANSPARENT);
+                    } else {
+                        let loop_str = format!("{}   ·   ", text);
+                        let g_unit = cp.layout_no_wrap(loop_str.clone(), font.clone(), col);
+                        let stride = g_unit.size().x.max(1.0);
+                        let offset = (now_t * speed) % stride;
+                        let start_x = clip.left() - offset;
+                        cp.galley(egui::pos2(start_x, ty), g_unit, egui::Color32::TRANSPARENT);
+                        let g_unit2 = cp.layout_no_wrap(loop_str, font, col);
+                        cp.galley(egui::pos2(start_x + stride, ty), g_unit2, egui::Color32::TRANSPARENT);
+                    }
+                };
 
-                if g_single.size().x <= text_clip.width() {
-                    let tx = text_clip.center().x - g_single.size().x * 0.5;
-                    cp.galley(egui::pos2(tx, ty), g_single, egui::Color32::TRANSPARENT);
+                if has_live_meta {
+                    let title_clip = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 12.0, rect.top() + 3.0),
+                        egui::pos2(rect.right() - 12.0, rect.top() + 18.0),
+                    );
+                    let artist_clip = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 12.0, rect.top() + 18.0),
+                        egui::pos2(rect.right() - 12.0, rect.bottom() - 6.0),
+                    );
+                    let primary = if !ui_state.live_title.is_empty() {
+                        ui_state.live_title.as_str()
+                    } else {
+                        ui_state.live_artist.as_str()
+                    };
+                    let secondary = if !ui_state.live_artist.is_empty() {
+                        format!("● {}", ui_state.live_artist)
+                    } else if !ui_state.live_app_name.is_empty() {
+                        format!("● {}", ui_state.live_app_name)
+                    } else {
+                        "● LIVE".to_string()
+                    };
+                    let sub_col = if ui_state.live_is_playing {
+                        egui::Color32::from_rgba_unmultiplied(150, 236, 185, 224)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(195, 202, 214, 196)
+                    };
+                    paint_marquee_line(
+                        title_clip,
+                        primary,
+                        egui::FontId::proportional(11.5),
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 246),
+                        22.0,
+                    );
+                    paint_marquee_line(
+                        artist_clip,
+                        &secondary,
+                        egui::FontId::proportional(9.5),
+                        sub_col,
+                        18.0,
+                    );
                 } else {
-                    let loop_str = format!("{}   ·   ", raw_title);
-                    let g_unit = cp.layout_no_wrap(loop_str.clone(), font.clone(), text_col);
-                    let stride = g_unit.size().x.max(1.0);
-                    let offset = (now_t * 24.0) % stride;
-                    let start_x = text_clip.left() - offset;
-                    cp.galley(egui::pos2(start_x, ty), g_unit, egui::Color32::TRANSPARENT);
-                    let g_unit2 = cp.layout_no_wrap(loop_str, font, text_col);
-                    cp.galley(egui::pos2(start_x + stride, ty), g_unit2, egui::Color32::TRANSPARENT);
+                    let text_clip = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 10.0, rect.top() + 2.0),
+                        egui::pos2(rect.right() - 10.0, rect.bottom() - 6.0),
+                    );
+                    paint_marquee_line(
+                        text_clip,
+                        &raw_title,
+                        egui::FontId::proportional(10.5),
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+                        24.0,
+                    );
                 }
 
                 let bar_y = rect.bottom() - 4.0;
@@ -1986,6 +2090,28 @@ fn draw_winamp_player(
                     p.rect_filled(fill, 1.0, accent);
                 }
             });
+
+        if !ui_state.export_status_banner.is_empty() {
+            let msg = ui_state.export_status_banner.clone();
+            egui::Area::new(egui::Id::new("dithr_export_banner"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 14.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(12, 15, 20, 215))
+                        .stroke(egui::Stroke::new(1.0, accent))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            );
+                        });
+                });
+        }
 
         if diag {
             egui::Area::new(egui::Id::new("dithr_diag_badge"))
@@ -2009,9 +2135,19 @@ fn draw_winamp_player(
         }
 
         // 2. Frameless Retina SF-Symbol-style vector icons centered 1:1 over the GPU Liquid Glass pills!
+        let dock_alpha = ui_state.dock_alpha.clamp(0.0, 1.0);
         let cx = screen.width() * 0.5;
         let dock_cy = blob_h + 28.0;
-        let playing = player.is_playing();
+        let playing = if ui_state.live_audio_mode {
+            ui_state.live_is_playing
+        } else {
+            player.is_playing()
+        };
+        let target_label = if !ui_state.live_app_name.is_empty() {
+            ui_state.live_app_name.clone()
+        } else {
+            "Apple Music / Spotify".to_string()
+        };
         let glass_btn = |ctx: &egui::Context, id_tag: &str, x: f32, y: f32, sz: f32, icon: MacIcon, lit: bool, tip: &str| -> bool {
             let mut clicked = false;
             egui::Area::new(egui::Id::new(id_tag))
@@ -2020,7 +2156,7 @@ fn draw_winamp_player(
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(sz, sz), egui::Sense::click());
                     let hovered = resp.hovered();
                     if hovered || lit {
-                        let ha = if hovered { 38 } else { 22 };
+                        let ha = ((if hovered { 38.0 } else { 22.0 }) * dock_alpha) as u8;
                         ui.painter().circle_filled(
                             r.center(),
                             sz * 0.46,
@@ -2028,11 +2164,11 @@ fn draw_winamp_player(
                         );
                     }
                     let col = if lit {
-                        accent
+                        egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (255.0 * dock_alpha) as u8)
                     } else if hovered {
-                        egui::Color32::WHITE
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * dock_alpha) as u8)
                     } else {
-                        egui::Color32::from_rgba_unmultiplied(245, 247, 252, 224)
+                        egui::Color32::from_rgba_unmultiplied(245, 247, 252, (224.0 * dock_alpha) as u8)
                     };
                     paint_mac_icon(ui.painter(), r, icon, col);
                     if resp.on_hover_text(tip).clicked() {
@@ -2042,7 +2178,7 @@ fn draw_winamp_player(
             clicked
         };
 
-        if screen.width() >= 360.0 {
+        if dock_alpha > 0.02 && screen.width() >= 360.0 {
             // Left Liquid Glass Pill (cx - 126): Visuals, Palette & Shape Mask
             if glass_btn(ctx, "lg_vis_l", cx - 162.0, dock_cy, 24.0, MacIcon::ChevronL, false, "Previous visual (←)") {
                 bus.solo_submodule = None;
@@ -2052,7 +2188,7 @@ fn draw_winamp_player(
                 bus.solo_submodule = None;
                 bus.switch_study(bus.study_idx + 1);
             }
-            if glass_btn(ctx, "lg_pal", cx - 114.0, dock_cy, 24.0, MacIcon::Palette, false, "Shuffle palette (Space)") {
+            if glass_btn(ctx, "lg_pal", cx - 114.0, dock_cy, 24.0, MacIcon::Palette, false, "Shuffle palette (G)") {
                 if let Some(idx) = bus.pick_next_taste_palette(catalog) {
                     ui_state.selected_palette_idx = idx;
                 }
@@ -2063,8 +2199,25 @@ fn draw_winamp_player(
             }
 
             // Center Hero Liquid Glass Pill (cx): Prev · Play/Pause · Next
-            if glass_btn(ctx, "lg_prev", cx - 38.0, dock_cy, 28.0, MacIcon::Prev, false, "Previous track ([)") {
-                if !ui_state.playlist.is_empty() {
+            let prev_tip = if ui_state.live_audio_mode {
+                format!("Previous track in {target_label} ([)")
+            } else {
+                "Previous track ([)".to_string()
+            };
+            let play_tip = if ui_state.live_audio_mode {
+                format!("Play / Pause {target_label}")
+            } else {
+                "Play / Pause".to_string()
+            };
+            let next_tip = if ui_state.live_audio_mode {
+                format!("Next track in {target_label} (])")
+            } else {
+                "Next track (])".to_string()
+            };
+            if glass_btn(ctx, "lg_prev", cx - 38.0, dock_cy, 28.0, MacIcon::Prev, false, &prev_tip) {
+                if ui_state.live_audio_mode {
+                    ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::PrevTrack);
+                } else if !ui_state.playlist.is_empty() {
                     let cur = ui_state.playlist_idx.unwrap_or(0);
                     let prev = (cur + ui_state.playlist.len() - 1) % ui_state.playlist.len();
                     let p = ui_state.playlist[prev].clone();
@@ -2084,12 +2237,18 @@ fn draw_winamp_player(
                 34.0,
                 if playing { MacIcon::Pause } else { MacIcon::Play },
                 false,
-                "Play / Pause",
+                &play_tip,
             ) {
-                player.set_playing(!playing);
+                if ui_state.live_audio_mode {
+                    ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::PlayPause);
+                } else {
+                    player.set_playing(!playing);
+                }
             }
-            if glass_btn(ctx, "lg_next", cx + 38.0, dock_cy, 28.0, MacIcon::Next, false, "Next track (])") {
-                if !ui_state.playlist.is_empty() {
+            if glass_btn(ctx, "lg_next", cx + 38.0, dock_cy, 28.0, MacIcon::Next, false, &next_tip) {
+                if ui_state.live_audio_mode {
+                    ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::NextTrack);
+                } else if !ui_state.playlist.is_empty() {
                     let cur = ui_state.playlist_idx.unwrap_or(0);
                     let next = (cur + 1) % ui_state.playlist.len();
                     let p = ui_state.playlist[next].clone();
@@ -2110,10 +2269,29 @@ fn draw_winamp_player(
             if glass_btn(ctx, "lg_studio", cx + 138.0, dock_cy, 24.0, MacIcon::Studio, false, "Studio View (P)") {
                 ui_state.shell_mode = ShellMode::Studio;
             }
-        } else {
+        } else if dock_alpha > 0.02 {
             // Compact Corner Mode: single centered Liquid Glass pill
-            if glass_btn(ctx, "lg_prev_c", cx - 58.0, dock_cy, 24.0, MacIcon::Prev, false, "Previous track ([)") {
-                player.seek_seconds(0.0);
+            let prev_tip = if ui_state.live_audio_mode {
+                format!("Previous track in {target_label} ([)")
+            } else {
+                "Previous track ([)".to_string()
+            };
+            let play_tip = if ui_state.live_audio_mode {
+                format!("Play / Pause {target_label}")
+            } else {
+                "Play / Pause".to_string()
+            };
+            let next_tip = if ui_state.live_audio_mode {
+                format!("Next track in {target_label} (])")
+            } else {
+                "Next track (])".to_string()
+            };
+            if glass_btn(ctx, "lg_prev_c", cx - 58.0, dock_cy, 24.0, MacIcon::Prev, false, &prev_tip) {
+                if ui_state.live_audio_mode {
+                    ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::PrevTrack);
+                } else {
+                    player.seek_seconds(0.0);
+                }
             }
             if glass_btn(
                 ctx,
@@ -2123,12 +2301,18 @@ fn draw_winamp_player(
                 30.0,
                 if playing { MacIcon::Pause } else { MacIcon::Play },
                 false,
-                "Play / Pause",
+                &play_tip,
             ) {
-                player.set_playing(!playing);
+                if ui_state.live_audio_mode {
+                    ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::PlayPause);
+                } else {
+                    player.set_playing(!playing);
+                }
             }
-            if glass_btn(ctx, "lg_next_c", cx + 10.0, dock_cy, 24.0, MacIcon::Next, false, "Next track (])") {
-                if !ui_state.playlist.is_empty() {
+            if glass_btn(ctx, "lg_next_c", cx + 10.0, dock_cy, 24.0, MacIcon::Next, false, &next_tip) {
+                if ui_state.live_audio_mode {
+                    ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::NextTrack);
+                } else if !ui_state.playlist.is_empty() {
                     let cur = ui_state.playlist_idx.unwrap_or(0);
                     let next = (cur + 1) % ui_state.playlist.len();
                     let p = ui_state.playlist[next].clone();
@@ -2233,7 +2417,12 @@ fn draw_winamp_player(
                         if (resp.clicked() || resp.dragged()) && total > 0.1 {
                             if let Some(pt) = resp.interact_pointer_pos() {
                                 let t = ((pt.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0) * total;
-                                player.seek_seconds(t);
+                                if ui_state.live_audio_mode {
+                                    ui_state.live_pos_sec = t;
+                                    ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::Seek(t));
+                                } else {
+                                    player.seek_seconds(t);
+                                }
                             }
                         }
                     }
@@ -2248,9 +2437,15 @@ fn draw_winamp_player(
 
                     // Transport + Volume + Open Track
                     ui.horizontal(|ui| {
-                        let playing = player.is_playing();
+                        let playing = if ui_state.live_audio_mode {
+                            ui_state.live_is_playing
+                        } else {
+                            player.is_playing()
+                        };
                         if mac_icon_button(ui, MacIcon::Prev, false, 0.9, 26.0, accent, "Previous Track ([)").clicked() {
-                            if !ui_state.playlist.is_empty() {
+                            if ui_state.live_audio_mode {
+                                ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::PrevTrack);
+                            } else if !ui_state.playlist.is_empty() {
                                 let cur = ui_state.playlist_idx.unwrap_or(0);
                                 let prev = (cur + ui_state.playlist.len() - 1) % ui_state.playlist.len();
                                 let p = ui_state.playlist[prev].clone();
@@ -2263,10 +2458,16 @@ fn draw_winamp_player(
                             }
                         }
                         if mac_play_button(ui, playing, accent).clicked() {
-                            player.set_playing(!playing);
+                            if ui_state.live_audio_mode {
+                                ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::PlayPause);
+                            } else {
+                                player.set_playing(!playing);
+                            }
                         }
                         if mac_icon_button(ui, MacIcon::Next, false, 0.9, 26.0, accent, "Next Track (])").clicked() {
-                            if !ui_state.playlist.is_empty() {
+                            if ui_state.live_audio_mode {
+                                ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::NextTrack);
+                            } else if !ui_state.playlist.is_empty() {
                                 let cur = ui_state.playlist_idx.unwrap_or(0);
                                 let next = (cur + 1) % ui_state.playlist.len();
                                 let p = ui_state.playlist[next].clone();
@@ -2277,10 +2478,23 @@ fn draw_winamp_player(
                             }
                         }
                         ui.add_space(8.0);
-                        let mut vol = player.volume();
                         ui.spacing_mut().slider_width = 76.0;
-                        if ui.add(egui::Slider::new(&mut vol, 0.0..=1.2).show_value(false)).on_hover_text("Volume").changed() {
-                            player.set_volume(vol);
+                        if ui_state.live_audio_mode {
+                            let mut vol = ui_state.live_volume;
+                            let vol_tip = if ui_state.live_app_name.is_empty() {
+                                "System Player Volume".to_string()
+                            } else {
+                                format!("{} Volume", ui_state.live_app_name)
+                            };
+                            if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).on_hover_text(vol_tip).changed() {
+                                ui_state.live_volume = vol;
+                                ui_state.pending_live_cmd = Some(crate::live_audio::LiveTransportCommand::SetVolume(vol));
+                            }
+                        } else {
+                            let mut vol = player.volume();
+                            if ui.add(egui::Slider::new(&mut vol, 0.0..=1.2).show_value(false)).on_hover_text("Volume").changed() {
+                                player.set_volume(vol);
+                            }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("+ Open…").on_hover_text("Open Audio Track (⌘O)").clicked() {
@@ -2300,6 +2514,9 @@ fn draw_winamp_player(
                     ui.horizontal_wrapped(|ui| {
                         if pill_button(ui, ui_state.live_audio_mode, "Live Audio (L)", egui::Color32::from_rgb(72, 214, 134)).clicked() {
                             ui_state.live_audio_toggle_requested = true;
+                        }
+                        if pill_button(ui, ui_state.auto_hide_dock_live, "Auto-Hide Dock", accent).clicked() {
+                            ui_state.auto_hide_dock_live = !ui_state.auto_hide_dock_live;
                         }
                         if pill_button(ui, ui_state.auto_shape_choreo, "Auto Morph (C)", accent).clicked() {
                             ui_state.auto_shape_choreo = !ui_state.auto_shape_choreo;
@@ -2334,7 +2551,7 @@ fn draw_winamp_player(
                             bus.switch_study(bus.study_idx + 1);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Palette").on_hover_text("Shuffle Palette (Space)").clicked() {
+                            if ui.small_button("Palette").on_hover_text("Shuffle Palette (G)").clicked() {
                                 if let Some(idx) = bus.pick_next_taste_palette(catalog) {
                                     ui_state.selected_palette_idx = idx;
                                 }

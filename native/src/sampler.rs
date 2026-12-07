@@ -1,7 +1,8 @@
 use crate::song_map::{SongMap, SongMapSample};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const SAMPLE_RATE: f32 = 48000.0;
@@ -123,6 +124,75 @@ pub struct MusicPlayer {
     pub track_name: String,
     pub track_path: String,
     pub song_map: SongMap,
+}
+
+fn decode_audio_mono_48k(path: &str) -> Result<Vec<f32>, String> {
+    // 1. Prefer ffmpeg piping raw f32le directly to stdout (zero /tmp files, supports all codecs)
+    if let Ok(out) = Command::new(ffmpeg_bin())
+        .args([
+            "-v", "error", "-i", path, "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        if out.status.success() && out.stdout.len() >= 4 {
+            return Ok(out
+                .stdout
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect());
+        }
+    }
+
+    // 2. Fallback on macOS: built-in /usr/bin/afconvert (works with zero Homebrew installs!)
+    #[cfg(target_os = "macos")]
+    {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_wav = std::env::temp_dir().join(format!("dithr-decode-{}-{}.wav", std::process::id(), seq));
+        let status = Command::new("/usr/bin/afconvert")
+            .args(["-f", "WAVE", "-d", "LEF32@48000", "-c", "1", path])
+            .arg(&tmp_wav)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status();
+        let bytes = std::fs::read(&tmp_wav);
+        let _ = std::fs::remove_file(&tmp_wav);
+
+        if let (Ok(st), Ok(wav)) = (status, bytes) {
+            if st.success() {
+                if let Some(pcm) = parse_wav_f32_data(&wav) {
+                    return Ok(pcm);
+                }
+            }
+        }
+    }
+
+    Err("Could not decode audio file (install `brew install ffmpeg` for broader format support)".into())
+}
+
+#[cfg(target_os = "macos")]
+fn parse_wav_f32_data(wav: &[u8]) -> Option<Vec<f32>> {
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut off = 12usize;
+    while off + 8 <= wav.len() {
+        let tag = &wav[off..off + 4];
+        let sz = u32::from_le_bytes([wav[off + 4], wav[off + 5], wav[off + 6], wav[off + 7]]) as usize;
+        let data_start = off + 8;
+        let data_end = data_start.saturating_add(sz).min(wav.len());
+        if tag == b"data" {
+            let pcm: Vec<f32> = wav[data_start..data_end]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            return if pcm.is_empty() { None } else { Some(pcm) };
+        }
+        off = data_start.saturating_add(sz + (sz & 1));
+    }
+    None
 }
 
 impl MusicPlayer {
@@ -273,22 +343,7 @@ impl MusicPlayer {
         if trimmed.is_empty() || !Path::new(trimmed).exists() {
             return Err("File not found".into());
         }
-        let pcm_path = "/tmp/dithr-music-track.f32";
-        let status = Command::new(ffmpeg_bin())
-            .args([
-                "-y", "-loglevel", "error", "-i", trimmed,
-                "-ac", "1", "-ar", "48000", "-f", "f32le", pcm_path,
-            ])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err("ffmpeg failed to decode audio file".into());
-        }
-        let bytes = std::fs::read(pcm_path).map_err(|e| e.to_string())?;
-        let samples: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
+        let samples = decode_audio_mono_48k(trimmed)?;
         if samples.is_empty() {
             return Err("Decoded track is empty".into());
         }

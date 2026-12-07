@@ -52,62 +52,98 @@ pub fn drain_menu_actions() -> Vec<MenuAction> {
 pub fn install_macos_menu_bar() {}
 
 #[cfg(target_os = "macos")]
-pub fn install_macos_menu_bar() {
-    use std::ffi::{c_char, c_void, CString};
+mod objc_ffi {
+    use std::ffi::{c_char, c_void, CStr, CString};
 
-    type Id = *mut c_void;
-    type Sel = *mut c_void;
-    type Class = *mut c_void;
+    pub type Id = *mut c_void;
+    pub type Sel = *mut c_void;
+    pub type Class = *mut c_void;
 
     #[link(name = "objc")]
+    #[link(name = "AppKit", kind = "framework")]
     extern "C" {
-        fn objc_getClass(name: *const c_char) -> Class;
-        fn sel_registerName(name: *const c_char) -> Sel;
-        fn objc_allocateClassPair(superclass: Class, name: *const c_char, extra_bytes: usize) -> Class;
-        fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
-        fn objc_registerClassPair(cls: Class);
-        fn objc_msgSend();
+        pub fn objc_getClass(name: *const c_char) -> Class;
+        pub fn sel_registerName(name: *const c_char) -> Sel;
+        pub fn objc_allocateClassPair(superclass: Class, name: *const c_char, extra_bytes: usize) -> Class;
+        pub fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
+        pub fn objc_registerClassPair(cls: Class);
+        pub fn objc_msgSend();
+        pub fn objc_autoreleasePoolPush() -> *mut c_void;
+        pub fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
 
-    unsafe fn sel(s: &str) -> Sel {
+    pub unsafe fn sel(s: &str) -> Sel {
         let cs = CString::new(s).unwrap();
         sel_registerName(cs.as_ptr())
     }
 
-    unsafe fn cls(s: &str) -> Class {
+    pub unsafe fn cls(s: &str) -> Class {
         let cs = CString::new(s).unwrap();
         objc_getClass(cs.as_ptr())
     }
 
-    unsafe fn msg0(obj: Id, s: &str) -> Id {
+    pub unsafe fn msg0(obj: Id, s: &str) -> Id {
         let f: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
         f(obj, sel(s))
     }
 
-    unsafe fn msg1_id(obj: Id, s: &str, a1: Id) -> Id {
+    pub unsafe fn msg0_isize(obj: Id, s: &str) -> isize {
+        let f: extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel(s))
+    }
+
+    pub unsafe fn msg0_cstr(obj: Id, s: &str) -> *const c_char {
+        let f: extern "C" fn(Id, Sel) -> *const c_char = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel(s))
+    }
+
+    pub unsafe fn msg1_id(obj: Id, s: &str, a1: Id) -> Id {
         let f: extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
         f(obj, sel(s), a1)
     }
 
-    unsafe fn msg1_isize(obj: Id, s: &str, a1: isize) -> Id {
+    pub unsafe fn msg1_isize(obj: Id, s: &str, a1: isize) -> Id {
         let f: extern "C" fn(Id, Sel, isize) -> Id = std::mem::transmute(objc_msgSend as *const ());
         f(obj, sel(s), a1)
     }
 
-    unsafe fn msg_tag(obj: Id) -> isize {
-        let f: extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
-        f(obj, sel("tag"))
+    pub unsafe fn msg1_bool(obj: Id, s: &str, a1: bool) {
+        let f: extern "C" fn(Id, Sel, bool) = std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel(s), a1);
     }
 
-    unsafe fn nsstring(text: &str) -> Id {
-        let cs = CString::new(text).unwrap();
+    pub unsafe fn nsstring(text: &str) -> Id {
+        let cs = CString::new(text).unwrap_or_else(|_| CString::new("").unwrap());
         let f: extern "C" fn(Class, Sel, *const c_char) -> Id =
             std::mem::transmute(objc_msgSend as *const ());
         f(cls("NSString"), sel("stringWithUTF8String:"), cs.as_ptr())
     }
 
+    pub unsafe fn panel_url_path(panel: Id) -> Option<String> {
+        let url = msg0(panel, "URL");
+        if url.is_null() {
+            return None;
+        }
+        let path_ns = msg0(url, "path");
+        if path_ns.is_null() {
+            return None;
+        }
+        let cstr = msg0_cstr(path_ns, "UTF8String");
+        if cstr.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(cstr).to_string_lossy().into_owned();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_macos_menu_bar() {
+    use objc_ffi::*;
+    use std::ffi::{c_void, CString};
+
     extern "C" fn on_menu_item(_this: Id, _cmd: Sel, sender: Id) {
-        let tag = unsafe { msg_tag(sender) };
+        let tag = unsafe { msg0_isize(sender, "tag") };
         let act = match tag {
             1 => Some(MenuAction::PlayPause),
             2 => Some(MenuAction::PrevTrack),
@@ -182,9 +218,9 @@ pub fn install_macos_menu_bar() {
             msg1_id(app, "setMainMenu:", main_menu);
         }
 
-        // Playback Menu
+        // Playback Menu (avoid Cmd+Space which macOS reserves for Spotlight)
         let playback = make_submenu(main_menu, "Playback");
-        add_item(playback, target, "Play / Pause", " ", 1);
+        add_item(playback, target, "Play / Pause", "\r", 1);
         add_item(playback, target, "Previous Track", "[", 2);
         add_item(playback, target, "Next Track", "]", 3);
         add_sep(playback);
@@ -229,4 +265,67 @@ pub fn install_macos_menu_bar() {
         add_item(view, target, "Show Diagnostics", "i", 11);
         add_item(view, target, "Toggle Fullscreen", "f", 12);
     });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_save_panel(_title: &str, _default_name: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_open_audio_panel() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn show_save_panel(title: &str, default_name: &str) -> Option<String> {
+    use objc_ffi::*;
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let app = msg0(cls("NSApplication"), "sharedApplication");
+        msg1_bool(app, "activateIgnoringOtherApps:", true);
+
+        let panel = msg0(cls("NSSavePanel"), "savePanel");
+        let chosen = if !panel.is_null() {
+            msg1_id(panel, "setTitle:", nsstring(title));
+            msg1_id(panel, "setNameFieldStringValue:", nsstring(default_name));
+            msg1_bool(panel, "setCanCreateDirectories:", true);
+            if msg0_isize(panel, "runModal") == 1 {
+                panel_url_path(panel)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        objc_autoreleasePoolPop(pool);
+        chosen
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn show_open_audio_panel() -> Option<String> {
+    use objc_ffi::*;
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let app = msg0(cls("NSApplication"), "sharedApplication");
+        msg1_bool(app, "activateIgnoringOtherApps:", true);
+
+        let panel = msg0(cls("NSOpenPanel"), "openPanel");
+        let chosen = if !panel.is_null() {
+            msg1_id(panel, "setTitle:", nsstring("Select an audio track for Dithr"));
+            msg1_bool(panel, "setCanChooseFiles:", true);
+            msg1_bool(panel, "setCanChooseDirectories:", false);
+            msg1_bool(panel, "setAllowsMultipleSelection:", false);
+            if msg0_isize(panel, "runModal") == 1 {
+                panel_url_path(panel)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        objc_autoreleasePoolPop(pool);
+        chosen
+    }
 }
