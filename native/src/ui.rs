@@ -61,6 +61,15 @@ pub struct UiState {
     pub lyrics_query_input: String,
     pub last_theme_accent: Option<egui::Color32>,
     pub pending_track_pick: Arc<Mutex<Option<String>>>,
+    pub live_audio_mode: bool,
+    pub live_audio_toggle_requested: bool,
+    pub live_track_title: String,
+    pub live_lyrics: Vec<crate::lyrics::LyricLine>,
+    pub live_pos_sec: f32,
+    pub live_dur_sec: f32,
+    pub auto_shape_choreo: bool,
+    pub show_lyrics: bool,
+    pub always_on_top: bool,
 }
 
 impl UiState {
@@ -99,6 +108,15 @@ impl UiState {
             lyrics_query_input: String::new(),
             last_theme_accent: None,
             pending_track_pick: Arc::new(Mutex::new(None)),
+            live_audio_mode: false,
+            live_audio_toggle_requested: false,
+            live_track_title: String::new(),
+            live_lyrics: Vec::new(),
+            live_pos_sec: 0.0,
+            live_dur_sec: 0.0,
+            auto_shape_choreo: true,
+            show_lyrics: true,
+            always_on_top: false,
         }
     }
 
@@ -1016,9 +1034,20 @@ fn draw_music_view(
                         .to_string_lossy()
                         .to_string();
                     let ps = bus.pixel_scale;
+                    let pal = Some(bus.palette_colors.clone());
+                    let burn_lyrics = ui_state.show_lyrics;
                     bus.status_toast = format!("Exporting 1080p60 MP4 → {out_p}...");
                     std::thread::spawn(move || {
-                        match crate::exporter::export_video(&src, &out_p, 1920, 1080, 60, ps, None, None) {
+                        let opts = crate::exporter::ExportOptions {
+                            width: 1920,
+                            height: 1080,
+                            fps: 60,
+                            pixel_scale: ps,
+                            locked_palette: pal,
+                            burn_lyrics,
+                            ..Default::default()
+                        };
+                        match crate::exporter::export_video(&src, &out_p, &opts) {
                             Ok(msg) => eprintln!("[dithr-export] {msg}"),
                             Err(e) => eprintln!("[dithr-export] error: {e}"),
                         }
@@ -1030,9 +1059,20 @@ fn draw_music_view(
                         .with_extension("dithr-4k60.mp4")
                         .to_string_lossy()
                         .to_string();
+                    let pal = Some(bus.palette_colors.clone());
+                    let burn_lyrics = ui_state.show_lyrics;
                     bus.status_toast = format!("Exporting 4K60 MP4 → {out_p}...");
                     std::thread::spawn(move || {
-                        match crate::exporter::export_video(&src, &out_p, 3840, 2160, 60, 2, None, None) {
+                        let opts = crate::exporter::ExportOptions {
+                            width: 3840,
+                            height: 2160,
+                            fps: 60,
+                            pixel_scale: 2,
+                            locked_palette: pal,
+                            burn_lyrics,
+                            ..Default::default()
+                        };
+                        match crate::exporter::export_video(&src, &out_p, &opts) {
                             Ok(msg) => eprintln!("[dithr-export] {msg}"),
                             Err(e) => eprintln!("[dithr-export] error: {e}"),
                         }
@@ -1826,19 +1866,72 @@ fn draw_winamp_player(
     let blob_h = ui_state.player_blob_h.clamp(160.0, screen.height());
     let diag = ui_state.show_diagnostics;
     let now_t = ctx.input(|i| i.time) as f32;
-    let (pos, total) = player.progress();
-    let raw_title = if !player.track_name.is_empty() && player.mode() == TrackMode::AudioFile {
+    let (pos, total) = if ui_state.live_audio_mode {
+        (ui_state.live_pos_sec, ui_state.live_dur_sec)
+    } else {
+        player.progress()
+    };
+    let raw_title = if ui_state.live_audio_mode {
+        if !ui_state.live_track_title.is_empty() {
+            format!("● LIVE · {}", ui_state.live_track_title)
+        } else {
+            "● LIVE · System Audio".into()
+        }
+    } else if !player.track_name.is_empty() && player.mode() == TrackMode::AudioFile {
         player.track_name.clone()
     } else {
         "Dithr Groove".into()
     };
 
-    // 1. Resting Ambient Marquee + Hairline Timeline embedded inside the sculpture (when HUD is closed)
+    // 1. Resting Ambient Marquee + Kinetic Synced Lyrics + Hairline Timeline (when HUD is closed)
     if !ui_state.player_controls_open {
-        let mq_w = (screen.width() * 0.44).clamp(118.0, 200.0);
+        let mq_w = (screen.width() * 0.44).clamp(118.0, 220.0);
         let mq_h = 25.0_f32;
         let mq_x = (screen.width() - mq_w) * 0.5;
-        let mq_y = (blob_h * 0.72).min(blob_h - mq_h - 22.0).max(24.0);
+        let mq_y = (blob_h * 0.78).min(blob_h - mq_h - 14.0).max(24.0);
+
+        // Kinetic Synced Lyrics floating cleanly above the marquee
+        if ui_state.show_lyrics {
+            let lyric_slice: &[crate::lyrics::LyricLine] = if ui_state.live_audio_mode {
+                &ui_state.live_lyrics
+            } else {
+                &player.song_map.lyric_lines
+            };
+            if let Some((cur_line, next_line, age)) = crate::lyrics::active_lyric_pair(lyric_slice, pos) {
+                let fade_in = (age / 0.22).clamp(0.0, 1.0);
+                let lyr_w = (screen.width() * 0.78).clamp(180.0, 560.0);
+                let lyr_x = (screen.width() - lyr_w) * 0.5;
+                let lyr_y = (mq_y - 46.0 - (1.0 - fade_in) * 5.0).max(16.0);
+                egui::Area::new(egui::Id::new("dithr_kinetic_lyrics"))
+                    .fixed_pos(egui::pos2(lyr_x, lyr_y))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        ui.set_width(lyr_w);
+                        ui.vertical_centered(|ui| {
+                            let a_main = (242.0 * fade_in) as u8;
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgba_unmultiplied(10, 12, 16, (150.0 * fade_in) as u8))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(12, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(cur_line)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(egui::Color32::from_rgba_unmultiplied(248, 250, 255, a_main)),
+                                    );
+                                    if let Some(nxt) = next_line {
+                                        ui.label(
+                                            egui::RichText::new(nxt)
+                                                .size(10.0)
+                                                .color(egui::Color32::from_rgba_unmultiplied(215, 220, 232, (135.0 * fade_in) as u8)),
+                                        );
+                                    }
+                                });
+                        });
+                    });
+            }
+        }
         egui::Area::new(egui::Id::new("dithr_rest_marquee"))
             .fixed_pos(egui::pos2(mq_x, mq_y))
             .interactable(false)
@@ -2201,6 +2294,22 @@ fn draw_winamp_player(
                         ui.label(egui::RichText::new("Dance Sensitivity").size(10.5).color(egui::Color32::from_gray(180)));
                         ui.spacing_mut().slider_width = (ui.available_width() - 42.0).max(80.0);
                         ui.add(egui::Slider::new(&mut bus.player_reactivity, 0.25..=2.5).fixed_decimals(2));
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if pill_button(ui, ui_state.live_audio_mode, "Live Audio (L)", egui::Color32::from_rgb(72, 214, 134)).clicked() {
+                            ui_state.live_audio_toggle_requested = true;
+                        }
+                        if pill_button(ui, ui_state.auto_shape_choreo, "Auto Morph (C)", accent).clicked() {
+                            ui_state.auto_shape_choreo = !ui_state.auto_shape_choreo;
+                        }
+                        if pill_button(ui, ui_state.show_lyrics, "Lyrics (Y)", accent).clicked() {
+                            ui_state.show_lyrics = !ui_state.show_lyrics;
+                        }
+                        if pill_button(ui, ui_state.always_on_top, "Pin on Top (T)", accent).clicked() {
+                            ui_state.always_on_top = !ui_state.always_on_top;
+                        }
                     });
 
                     ui.add_space(8.0);

@@ -1,6 +1,7 @@
 mod audio;
 mod engine;
 mod exporter;
+mod live_audio;
 mod lyrics;
 mod mac_menu;
 mod palette;
@@ -12,11 +13,12 @@ mod ui;
 
 use audio::{AudioEngine, AudioFrame, SongPhase};
 use engine::RenderEngine;
+use live_audio::{NowPlayingMonitor, SystemAudioTap};
 use mac_menu::{drain_menu_actions, install_macos_menu_bar, MenuAction};
 use palette::{load_catalog, PalettePreset};
 use sampler::MusicPlayer;
 use signal_bus::SignalBus;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use studies::{study_info, STUDY_COUNT, SUBMODULE_COUNT};
 use ui::{apply_player_mask_mode, draw_studio, ShellMode, UiState};
@@ -27,7 +29,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::WindowExtMacOS;
-use winit::window::{Fullscreen, ResizeDirection, Window, WindowId};
+use winit::window::{Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
 
 const PLAYER_DEFAULT_W: f64 = 720.0;
 const PLAYER_DEFAULT_BLOB_H: f64 = 552.0;
@@ -77,6 +79,14 @@ struct NativeApp {
     snare_dir: f32,
     last_spill_section: u32,
     last_spill_phrase: u32,
+    system_tap: SystemAudioTap,
+    now_playing: NowPlayingMonitor,
+    live_lyrics_slot: Arc<Mutex<Option<(String, Vec<lyrics::LyricLine>)>>>,
+    last_live_query: String,
+    prev_mask_mode: u32,
+    active_mask_mode: u32,
+    mask_morph_t: f32,
+    last_always_on_top: bool,
 }
 
 impl NativeApp {
@@ -181,6 +191,156 @@ impl NativeApp {
             snare_dir: 1.0,
             last_spill_section: 0,
             last_spill_phrase: 0,
+            system_tap: SystemAudioTap::new(),
+            now_playing: NowPlayingMonitor::new(),
+            live_lyrics_slot: Arc::new(Mutex::new(None)),
+            last_live_query: String::new(),
+            prev_mask_mode: 0,
+            active_mask_mode: 0,
+            mask_morph_t: 1.0,
+            last_always_on_top: false,
+        }
+    }
+
+    fn toggle_live_audio(&mut self) {
+        if self.ui_state.live_audio_mode {
+            self.ui_state.live_audio_mode = false;
+            self.system_tap.stop();
+            self.now_playing.set_enabled(false);
+            self.ui_state.live_track_title.clear();
+            self.ui_state.live_lyrics.clear();
+            self.last_live_query.clear();
+            self.bus.status_toast = "Live System Audio stopped".into();
+        } else {
+            self.player.set_playing(false);
+            match self.system_tap.start() {
+                Ok(()) => {
+                    self.ui_state.live_audio_mode = true;
+                    self.now_playing.set_enabled(true);
+                    self.bus.status_toast = "Live System Audio active (Spotify / Music / DAW)".into();
+                }
+                Err(e) => {
+                    // Graceful fallback to CoreAudio input device (BlackHole / Loopback / Mic)
+                    self.audio.set_source(audio::AudioSourceKind::CoreAudio);
+                    self.ui_state.live_audio_mode = true;
+                    self.now_playing.set_enabled(true);
+                    self.bus.status_toast = format!("Live Audio via CoreAudio ({e})");
+                }
+            }
+        }
+    }
+
+    fn trigger_export(&mut self, w: u32, h: u32, ps: u32, suffix: &'static str, transparent_alpha: bool) {
+        if self.player.track_path.is_empty() {
+            self.bus.status_toast = "Load an audio track first (⌘O or drop file) to export video".into();
+            return;
+        }
+        let src = self.player.track_path.clone();
+        let sid = study_info(self.bus.study_idx).shader_id;
+        let mask_opt = if self.ui_state.shell_mode == ShellMode::Player || transparent_alpha {
+            Some(self.ui_state.player_mask_mode)
+        } else {
+            None
+        };
+        let ext = if transparent_alpha { "mov" } else { "mp4" };
+        let default_name = format!(
+            "{}-dithr-{}.{}",
+            std::path::Path::new(&src)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dithr"),
+            suffix,
+            ext
+        );
+        let opts = exporter::ExportOptions {
+            width: w,
+            height: h,
+            fps: 60,
+            pixel_scale: ps,
+            max_secs: None,
+            force_study_shader_id: Some(sid),
+            player_mask_mode: mask_opt,
+            player_reactivity: self.bus.player_reactivity,
+            transparent_alpha,
+            locked_palette: Some(self.bus.palette_colors.clone()),
+            auto_choreo: self.ui_state.auto_shape_choreo && mask_opt.is_some(),
+            burn_lyrics: self.ui_state.show_lyrics && !transparent_alpha,
+        };
+        self.bus.status_toast = format!("Choose destination for {suffix} export…");
+        std::thread::spawn(move || {
+            let script = format!(
+                r#"POSIX path of (choose file name with prompt "Export Dithr {} Video with Audio" default name "{}")"#,
+                suffix,
+                default_name.replace('"', "")
+            );
+            if let Ok(out) = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", &script])
+                .output()
+            {
+                if out.status.success() {
+                    let mut dst = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !dst.is_empty() {
+                        let dot_ext = format!(".{ext}");
+                        if !dst.ends_with(&dot_ext) {
+                            dst.push_str(&dot_ext);
+                        }
+                        eprintln!("[dithr-export] Starting {w}x{h}60 ({suffix}) export -> {dst}");
+                        match exporter::export_video(&src, &dst, &opts) {
+                            Ok(msg) => {
+                                eprintln!("[dithr-export] {msg}");
+                                let notify = format!(
+                                    r#"display notification "{}" with title "Dithr Export Complete""#,
+                                    dst.replace('"', "")
+                                );
+                                let _ = std::process::Command::new("/usr/bin/osascript")
+                                    .args(["-e", &notify])
+                                    .status();
+                            }
+                            Err(e) => eprintln!("[dithr-export] error: {e}"),
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_dropped_path(&mut self, path: &std::path::Path) {
+        const AUDIO_EXTS: &[&str] = &["wav", "mp3", "m4a", "flac", "aiff", "aif", "ogg", "aac", "opus"];
+        let mut files: Vec<String> = Vec::new();
+        if path.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(path) {
+                let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for p in entries {
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        if AUDIO_EXTS.contains(&ext.to_lowercase().as_str()) {
+                            files.push(p.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if AUDIO_EXTS.contains(&ext.to_lowercase().as_str()) {
+                files.push(path.to_string_lossy().to_string());
+            }
+        }
+        if files.is_empty() {
+            self.bus.status_toast = "Drop an audio file or folder (.wav, .mp3, .m4a, .flac)".into();
+            return;
+        }
+        if self.ui_state.live_audio_mode {
+            self.toggle_live_audio();
+        }
+        let first = files[0].clone();
+        for f in &files {
+            if !self.ui_state.playlist.contains(f) {
+                self.ui_state.playlist.push(f.clone());
+            }
+        }
+        if self.player.load_file(&first, true).is_ok() {
+            self.ui_state.add_and_select_track(&first);
+            self.bus.last_mood_signature.clear();
+            self.bus.status_toast = format!("Queued {} track(s) · Playing {}", files.len(), self.player.track_name);
         }
     }
 
@@ -229,6 +389,15 @@ impl NativeApp {
                 self.player_blob_h + extra,
             ));
             self.last_playlist_open = self.ui_state.playlist_open;
+        }
+
+        if self.ui_state.always_on_top != self.last_always_on_top {
+            self.window.set_window_level(if self.ui_state.always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+            self.last_always_on_top = self.ui_state.always_on_top;
         }
 
         if let Some(dir_code) = self.ui_state.start_resize_drag.take() {
@@ -329,6 +498,45 @@ impl NativeApp {
                     }
                 }
                 MenuAction::OpenTrack => self.ui_state.open_audio_file_picker(),
+                MenuAction::ToggleLiveAudio => self.toggle_live_audio(),
+                MenuAction::Export1080p => {
+                    let ps = self.bus.pixel_scale.clamp(2, 6);
+                    self.trigger_export(1920, 1080, ps, "1080p60", false);
+                }
+                MenuAction::ExportSquare => {
+                    let ps = self.bus.pixel_scale.clamp(2, 6);
+                    self.trigger_export(1080, 1080, ps, "square-1x1", false);
+                }
+                MenuAction::ExportVertical => {
+                    let ps = self.bus.pixel_scale.clamp(2, 6);
+                    self.trigger_export(1080, 1920, ps, "vertical-9x16", false);
+                }
+                MenuAction::ExportAlphaProRes => {
+                    let ps = self.bus.pixel_scale.clamp(2, 6);
+                    self.trigger_export(1080, 1080, ps, "alpha-prores4444", true);
+                }
+                MenuAction::Export4k => {
+                    self.trigger_export(3840, 2160, 2, "4k60", false);
+                }
+                MenuAction::ToggleAutoChoreo => {
+                    self.ui_state.auto_shape_choreo = !self.ui_state.auto_shape_choreo;
+                    self.bus.status_toast = if self.ui_state.auto_shape_choreo {
+                        "Auto Shape Choreography ON".into()
+                    } else {
+                        "Auto Shape Choreography OFF".into()
+                    };
+                }
+                MenuAction::ToggleAlwaysOnTop => {
+                    self.ui_state.always_on_top = !self.ui_state.always_on_top;
+                    self.bus.status_toast = if self.ui_state.always_on_top {
+                        "Pinned Always on Top".into()
+                    } else {
+                        "Unpinned window".into()
+                    };
+                }
+                MenuAction::ToggleLyrics => {
+                    self.ui_state.show_lyrics = !self.ui_state.show_lyrics;
+                }
                 MenuAction::NextVisual => {
                     self.bus.solo_submodule = None;
                     self.bus.switch_study(self.bus.study_idx + 1);
@@ -372,6 +580,11 @@ impl NativeApp {
 
         self.sync_shell_window();
 
+        if self.ui_state.live_audio_toggle_requested {
+            self.ui_state.live_audio_toggle_requested = false;
+            self.toggle_live_audio();
+        }
+
         if self.ui_state.toggle_vsync_requested {
             self.ui_state.toggle_vsync_requested = false;
             self.toggle_vsync();
@@ -386,7 +599,44 @@ impl NativeApp {
             self.window.set_fullscreen(fs);
         }
 
-        let mut audio_frame: AudioFrame = if self.player.copy_recent_output(&mut self.pcm_scratch) {
+        // Poll Live Now Playing (Spotify / Apple Music) & auto-fetch synced lyrics in background
+        if self.ui_state.live_audio_mode {
+            if let Ok(mut guard) = self.live_lyrics_slot.try_lock() {
+                if let Some((_q, lines)) = guard.take() {
+                    self.ui_state.live_lyrics = lines;
+                }
+            }
+            if let Some(np) = self.now_playing.current() {
+                self.ui_state.live_track_title = np.display_title();
+                self.ui_state.live_pos_sec = np.interpolated_position();
+                self.ui_state.live_dur_sec = np.duration_sec;
+                let q = np.query_string();
+                if !q.is_empty() && q != self.last_live_query {
+                    self.last_live_query = q.clone();
+                    self.ui_state.live_lyrics.clear();
+                    let dur = np.duration_sec;
+                    let slot = Arc::clone(&self.live_lyrics_slot);
+                    std::thread::spawn(move || {
+                        if let Some((_title, lrc)) = lyrics::auto_resolve_lrc(&q, dur, None) {
+                            let lines = lyrics::parse_lrc(&lrc);
+                            if !lines.is_empty() {
+                                if let Ok(mut g) = slot.lock() {
+                                    *g = Some((q, lines));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        let mut audio_frame: AudioFrame = if self.ui_state.live_audio_mode && self.system_tap.is_active() {
+            if self.system_tap.read_window(&mut self.pcm_scratch) {
+                self.audio.sample_external_pcm(&self.pcm_scratch, dt, self.bus.audio_gain, 1.0)
+            } else {
+                self.audio.sample(dt, self.bus.audio_gain, 1.0)
+            }
+        } else if self.player.copy_recent_output(&mut self.pcm_scratch) {
             self.audio.sample_external_pcm(&self.pcm_scratch, dt, self.bus.audio_gain, 1.0)
         } else {
             self.audio.sample(dt, self.bus.audio_gain, 1.0)
@@ -475,6 +725,24 @@ impl NativeApp {
             self.spill_burst_cd = 1.4;
             self.last_spill_section = audio_frame.section_id;
             self.last_spill_phrase = cur_phrase;
+            // Section-driven Auto Shape Choreography (skips physical media shapes 5 & 6 when user picked them)
+            if self.ui_state.shell_mode == ShellMode::Player
+                && self.ui_state.auto_shape_choreo
+                && self.ui_state.player_mask_mode != 5
+                && self.ui_state.player_mask_mode != 6
+            {
+                let sec_lbl = if !self.ui_state.live_audio_mode && self.player.song_map.is_ready() {
+                    self.player.song_map.section_label(audio_frame.section_id as usize)
+                } else {
+                    audio_frame.phase.label()
+                };
+                let next_m = exporter::choreo_mask_for_section(
+                    sec_lbl,
+                    audio_frame.section_id,
+                    self.ui_state.player_mask_mode,
+                );
+                apply_player_mask_mode(&mut self.ui_state, &mut self.bus, next_m);
+            }
         } else if cur_phrase != self.last_spill_phrase && cur_phrase > 0 {
             // Expressive splash impulse on every 4-bar musical phrase boundary
             self.spill_burst_vel = self.spill_burst_vel.max(0.0) + 2.9 * sens.sqrt();
@@ -512,6 +780,16 @@ impl NativeApp {
         self.spill_swirl += self.spill_swirl_vel * dt;
         self.spill_swirl_vel *= (-dt * 1.85).exp();
 
+        // Smooth SDF shape morph transition whenever player_mask_mode changes
+        if self.ui_state.player_mask_mode != self.active_mask_mode {
+            self.prev_mask_mode = self.active_mask_mode;
+            self.active_mask_mode = self.ui_state.player_mask_mode;
+            self.mask_morph_t = 0.0;
+        }
+        if self.mask_morph_t < 1.0 {
+            self.mask_morph_t = (self.mask_morph_t + dt * 1.15).min(1.0);
+        }
+
         if self.ui_state.shell_mode == ShellMode::Player {
             let sf = self.window.scale_factor() as f32;
             let sid = study_info(self.bus.study_idx).shader_id;
@@ -531,6 +809,12 @@ impl NativeApp {
                 self.spill_flow,
                 self.spill_energy,
                 self.spill_burst,
+            ];
+            self.engine.player_mask_morph = [
+                self.prev_mask_mode as f32,
+                self.mask_morph_t,
+                0.0,
+                0.0,
             ];
         }
 
@@ -677,6 +961,9 @@ impl ApplicationHandler for Launcher {
                     }
                 }
             }
+            WindowEvent::DroppedFile(path) => {
+                app.handle_dropped_path(&path);
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if app.egui_ctx.wants_keyboard_input() {
                     return;
@@ -732,6 +1019,16 @@ impl ApplicationHandler for Launcher {
                             let next = app.ui_state.player_mask_mode + 1;
                             apply_player_mask_mode(&mut app.ui_state, &mut app.bus, next);
                         }
+                        KeyCode::KeyL => app.toggle_live_audio(),
+                        KeyCode::KeyT => {
+                            app.ui_state.always_on_top = !app.ui_state.always_on_top;
+                            app.bus.status_toast = if app.ui_state.always_on_top {
+                                "Pinned Always on Top".into()
+                            } else {
+                                "Unpinned window".into()
+                            };
+                        }
+                        KeyCode::KeyY => app.ui_state.show_lyrics = !app.ui_state.show_lyrics,
                         KeyCode::KeyI => app.ui_state.show_diagnostics = !app.ui_state.show_diagnostics,
                         KeyCode::KeyC => {
                             app.audio.song_form.manual_reset();
@@ -971,9 +1268,22 @@ fn main() {
     }
     if let Some(idx) = args.iter().position(|a| a == "--render") {
         let track = args.get(idx + 1).map(|s| s.as_str()).unwrap_or("native/.local/track.wav");
-        let out_mp4 = args.get(idx + 2).map(|s| s.as_str()).unwrap_or("native/.local/render.mp4");
+        let out_file = args.get(idx + 2).map(|s| s.as_str()).unwrap_or("native/.local/render.mp4");
         let is_4k = args.iter().any(|a| a == "--4k");
-        let (w, h, ps) = if is_4k { (3840, 2160, 2) } else { (1920, 1080, 4) };
+        let is_square = args.iter().any(|a| a == "--square");
+        let is_vertical = args.iter().any(|a| a == "--vertical");
+        let is_alpha = args.iter().any(|a| a == "--alpha");
+        let auto_choreo = args.iter().any(|a| a == "--choreo");
+        let burn_lyrics = args.iter().any(|a| a == "--lyrics");
+        let (w, h, ps) = if is_4k {
+            (3840, 2160, 2)
+        } else if is_square {
+            (1080, 1080, 4)
+        } else if is_vertical {
+            (1080, 1920, 4)
+        } else {
+            (1920, 1080, 4)
+        };
         let max_secs = args
             .iter()
             .position(|a| a == "--max-secs")
@@ -984,7 +1294,27 @@ fn main() {
             .position(|a| a == "--study")
             .and_then(|i| args.get(i + 1))
             .and_then(|s| s.parse::<u32>().ok());
-        match exporter::export_video(track, out_mp4, w, h, 60, ps, max_secs, force_sid) {
+        let mask_mode = args
+            .iter()
+            .position(|a| a == "--mask")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<u32>().ok())
+            .or(if is_alpha { Some(0) } else { None });
+        let opts = exporter::ExportOptions {
+            width: w,
+            height: h,
+            fps: 60,
+            pixel_scale: ps,
+            max_secs,
+            force_study_shader_id: force_sid,
+            player_mask_mode: mask_mode,
+            player_reactivity: 1.15,
+            transparent_alpha: is_alpha,
+            locked_palette: None,
+            auto_choreo,
+            burn_lyrics,
+        };
+        match exporter::export_video(track, out_file, &opts) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
                 eprintln!("Export failed: {e}");

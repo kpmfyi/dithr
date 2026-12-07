@@ -75,6 +75,7 @@ struct CompParams {
     mask_rect: [f32; 4],
     mask_meta: [f32; 4],
     mask_audio: [f32; 4],
+    mask_morph: [f32; 4],
 }
 
 const MAX_SUBSTEPS: u32 = 3;
@@ -219,6 +220,7 @@ pub struct RenderEngine {
     pub player_mask_rect: [f32; 4],
     pub player_mask_meta: [f32; 4],
     pub player_mask_audio: [f32; 4],
+    pub player_mask_morph: [f32; 4],
     sim_buf: wgpu::Buffer,
     comp_buf: wgpu::Buffer,
     sim_layout: wgpu::BindGroupLayout,
@@ -395,6 +397,7 @@ impl RenderEngine {
             player_mask_rect: [0.0; 4],
             player_mask_meta: [1.0, 0.0, 0.0, 0.0],
             player_mask_audio: [0.0; 4],
+            player_mask_morph: [0.0, 1.0, 0.0, 0.0],
             sim_buf,
             comp_buf,
             sim_layout,
@@ -506,6 +509,7 @@ impl RenderEngine {
             mask_rect: self.player_mask_rect,
             mask_meta: self.player_mask_meta,
             mask_audio: self.player_mask_audio,
+            mask_morph: self.player_mask_morph,
         };
         queue.write_buffer(&self.comp_buf, 0, bytemuck::bytes_of(&cp_params));
 

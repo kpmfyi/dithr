@@ -8,6 +8,72 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+/// Curated non-media shapes for section-driven auto-choreography (skips Vinyl/Cassette).
+pub fn choreo_mask_for_section(label: &str, section_id: u32, current: u32) -> u32 {
+    let low = label.to_lowercase();
+    let cand = if low.contains("intro") {
+        0 // Liquid Spill
+    } else if low.contains("outro") {
+        10 // Pixel Erosion
+    } else if low.contains("bridge") {
+        4 // Gravity Swarm
+    } else if low.contains("pre-chorus") || low.contains("build") {
+        3 // Kinetic Louvers
+    } else if low.contains("chorus") || low.contains("drop") {
+        const CHORUS_SHAPES: [u32; 4] = [9, 8, 7, 1]; // Seismic Rift, Entropy Blocks, Torn Strata, Shattered Prism
+        CHORUS_SHAPES[(section_id as usize) % CHORUS_SHAPES.len()]
+    } else {
+        const VERSE_SHAPES: [u32; 4] = [0, 7, 2, 10]; // Liquid Spill, Torn Strata, Cymatic Bloom, Pixel Erosion
+        VERSE_SHAPES[(section_id as usize) % VERSE_SHAPES.len()]
+    };
+    if cand == current {
+        const FALLBACK: [u32; 6] = [0, 7, 8, 9, 10, 1];
+        let pos = FALLBACK.iter().position(|&m| m == current).unwrap_or(0);
+        FALLBACK[(pos + 1) % FALLBACK.len()]
+    } else {
+        cand
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportOptions {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub pixel_scale: u32,
+    pub max_secs: Option<f32>,
+    pub force_study_shader_id: Option<u32>,
+    pub player_mask_mode: Option<u32>,
+    pub player_reactivity: f32,
+    /// True transparent ProRes 4444 `.mov` alpha channel (requires `player_mask_mode.is_some()`).
+    pub transparent_alpha: bool,
+    /// Optional exact active palette hex colors to lock WYSIWYG output (otherwise auto-mood).
+    pub locked_palette: Option<Vec<String>>,
+    /// Smoothly morph shapes across song sections / 4-bar phrases.
+    pub auto_choreo: bool,
+    /// Burn synced lyrics into the exported video when `.lrc` lines are available.
+    pub burn_lyrics: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            pixel_scale: 4,
+            max_secs: None,
+            force_study_shader_id: None,
+            player_mask_mode: None,
+            player_reactivity: 1.15,
+            transparent_alpha: false,
+            locked_palette: None,
+            auto_choreo: false,
+            burn_lyrics: false,
+        }
+    }
+}
+
 fn find_ffmpeg() -> &'static str {
     for cand in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"] {
         if Command::new(cand).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
@@ -17,22 +83,23 @@ fn find_ffmpeg() -> &'static str {
     "ffmpeg"
 }
 
-/// Renders an entire audio track offline into a razor-sharp 1080p 60fps MP4 music video
-/// using headless Metal compute shaders, Beat-1 Song Journey choreography, Mood-Matched
-/// Taste-Ranked Palettes, and real 4-stem FFT audio extraction — muxing the original audio via ffmpeg.
-pub fn export_video(
-    track_path: &str,
-    out_mp4: &str,
-    width: u32,
-    height: u32,
-    fps: u32,
-    pixel_scale: u32,
-    max_secs: Option<f32>,
-    force_study_shader_id: Option<u32>,
-) -> Result<String, String> {
+/// Renders an audio track offline into H.264 MP4 (16:9, 1:1, 9:16) or true transparent ProRes 4444 MOV
+/// using headless Metal compute shaders, 4-stem dance physics, smooth SDF shape morphing,
+/// and optional synced kinetic lyric burn-in — muxing the original audio via ffmpeg.
+pub fn export_video(track_path: &str, out_path: &str, opts: &ExportOptions) -> Result<String, String> {
     if !Path::new(track_path).exists() {
         return Err(format!("Track not found: {track_path}"));
     }
+    if let Some(parent) = Path::new(out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let width = opts.width;
+    let height = opts.height;
+    let fps = opts.fps;
+    let alpha_mode = opts.transparent_alpha && opts.player_mask_mode.is_some();
+
     let mut player = MusicPlayer::new();
     player.load_file(track_path, false)?;
     let samples = player.decoded_samples();
@@ -41,11 +108,19 @@ pub fn export_video(
         return Err("Track decoded empty or SongMap not ready".into());
     }
 
-    let dur = match max_secs {
+    let dur = match opts.max_secs {
         Some(lim) if lim > 0.5 => song_map.duration_sec.min(lim),
         _ => song_map.duration_sec,
     };
     let total_frames = (dur * fps as f32).ceil() as u32;
+
+    // Optional synced lyrics ASS subtitle burn-in
+    let ass_tmp = std::path::PathBuf::from("/tmp/dithr_export_lyrics.ass");
+    let use_lyrics_filter = if opts.burn_lyrics && !song_map.lyric_lines.is_empty() && !alpha_mode {
+        crate::lyrics::write_ass_subtitles(&song_map.lyric_lines, width, height, &ass_tmp).is_ok()
+    } else {
+        false
+    };
 
     // 1. Initialize headless Metal GPU device & RenderEngine
     let instance = wgpu::Instance::default();
@@ -82,12 +157,20 @@ pub fn export_video(
 
     let catalog = load_catalog();
     let mut bus = SignalBus::new(&catalog);
-    bus.pixel_scale = pixel_scale.clamp(1, 16);
-    bus.song_journey = force_study_shader_id.is_none();
-    bus.auto_mood_palette = true;
-    let mood = song_map.song_mood();
-    bus.apply_song_mood(&mood, &catalog);
-    if let Some(sid) = force_study_shader_id {
+    bus.pixel_scale = opts.pixel_scale.clamp(1, 16);
+    bus.song_journey = opts.force_study_shader_id.is_none();
+    if let Some(ref pal) = opts.locked_palette {
+        if pal.len() >= 2 {
+            bus.palette_colors = pal.clone();
+            bus.auto_mood_palette = false;
+            bus.snap_palette_once = true;
+        }
+    } else {
+        bus.auto_mood_palette = true;
+        let mood = song_map.song_mood();
+        bus.apply_song_mood(&mood, &catalog);
+    }
+    if let Some(sid) = opts.force_study_shader_id {
         if let Some(idx) = crate::studies::STUDIES.iter().position(|s| s.shader_id == sid) {
             bus.study_idx = idx;
         }
@@ -95,7 +178,7 @@ pub fn export_video(
         let first_lbl = song_map.section_label(0).to_string();
         bus.apply_song_journey(&first_lbl, 0);
     }
-    bus.scene_wipe = 0.0; // Start clean on frame 0!
+    bus.scene_wipe = 0.0;
 
     let mut engine = RenderEngine::new(&device, format, width, height, bus.pixel_scale);
     let mut audio = AudioEngine::new();
@@ -114,18 +197,36 @@ pub fn export_video(
         "-t", &format!("{dur:.3}"),
         "-map", "0:v:0",
         "-map", "1:a:0?",
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "16",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "256k",
-        "-shortest",
-        out_mp4,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    ]);
+    if use_lyrics_filter {
+        let vf = format!("ass={}", ass_tmp.to_string_lossy());
+        cmd.args(["-vf", &vf]);
+    }
+    if alpha_mode {
+        // ProRes 4444 with genuine 10-bit alpha channel (yuva444p10le) + uncompressed PCM audio
+        cmd.args([
+            "-c:v", "prores_ks",
+            "-profile:v", "4",
+            "-vendor", "apl0",
+            "-bits_per_mb", "8000",
+            "-pix_fmt", "yuva444p10le",
+            "-c:a", "pcm_s16le",
+            "-shortest",
+            out_path,
+        ]);
+    } else {
+        cmd.args([
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "16",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "256k",
+            "-shortest",
+            out_path,
+        ]);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
 
     let mut child = cmd.spawn().map_err(|e| format!("Failed to launch {ffmpeg}: {e}"))?;
     let mut stdin = child.stdin.take().ok_or_else(|| "Failed to open ffmpeg stdin".to_string())?;
@@ -136,6 +237,45 @@ pub fn export_video(
     let mut last_sec = 0u32;
     let mut pcm_win = [0.0f32; 1024];
     let mut tight_buf = vec![0u8; (width * height * 4) as usize];
+
+    // 4-stem modern-pop dance physics & smooth SDF shape morphing state
+    let sens = opts.player_reactivity.clamp(0.2, 2.5);
+    let mut spill_bass = 0.0f32;
+    let mut spill_flow = 0.0f32;
+    let mut spill_energy = 0.25f32;
+    let mut spill_baseline = 0.22f32;
+    let mut spill_burst = 0.0f32;
+    let mut spill_burst_vel = 0.0f32;
+    let mut spill_swirl = 0.0f32;
+    let mut spill_swirl_vel = 0.0f32;
+    let mut spill_burst_cd = 0.0f32;
+    let mut prev_snare = 0.0f32;
+    let mut snare_dir = 1.0f32;
+    let mut last_spill_phrase = 0u32;
+
+    let mut cur_mask = opts.player_mask_mode.unwrap_or(0);
+    let mut prev_mask = cur_mask;
+    let mut morph_t = 1.0f32;
+
+    let v_scale = (width.min(height) as f32 / 552.0).max(1.0);
+    if opts.player_mask_mode.is_some() {
+        let wf = width as f32;
+        let hf = height as f32;
+        let pad = 28.0 * v_scale;
+        // For tall 9:16 vertical canvases, keep sculpture comfortably centered with room for lyrics below
+        let rx = (wf * 0.5 - pad).max(60.0);
+        let ry = if height > width {
+            (wf * 0.54).min(hf * 0.42)
+        } else {
+            (hf * 0.5 - pad).max(60.0)
+        };
+        engine.player_mask_rect = [
+            wf * 0.5,
+            hf * 0.5 - if use_lyrics_filter { 24.0 * v_scale } else { 2.0 * v_scale },
+            rx,
+            ry,
+        ];
+    }
 
     for f in 0..total_frames {
         let sec_pos = f as f32 * dt;
@@ -170,6 +310,87 @@ pub fn export_video(
 
         let signals = bus.evaluate(af, sim_time);
         sim_time += dt * signals.time_scale;
+
+        if opts.player_mask_mode.is_some() {
+            let kick = af.stems[0];
+            let snare = af.stems[1];
+            let vocal = af.stems[2];
+            let hat = af.stems[3];
+            let inst_loud = (af.bass * 0.45 + af.mid * 0.35 + af.treble * 0.20).clamp(0.0, 1.5);
+            spill_baseline += (inst_loud - spill_baseline) * (1.0 - (-dt * 0.28).exp());
+            let rel_lift = (inst_loud - spill_baseline * 0.72).max(0.0);
+
+            let target_bass = ((af.bass * 0.55 + kick * 0.85 + rel_lift * 0.45) * sens).clamp(0.0, 1.8);
+            let bass_rate = if target_bass > spill_bass { 18.0 } else { 4.8 };
+            spill_bass += (target_bass - spill_bass) * (1.0 - (-dt * bass_rate).exp());
+
+            spill_flow += dt * (0.35 + (af.mid * 0.85 + vocal * 1.25 + hat * 0.40) * sens);
+            let target_energy = ((af.tension * 0.52 + rel_lift * 0.75 + hat * 0.35) * sens).clamp(0.0, 1.45);
+            spill_energy += (target_energy - spill_energy) * (1.0 - (-dt * 3.2).exp());
+
+            let snare_rise = (snare - prev_snare).max(0.0);
+            prev_snare = snare;
+            if snare_rise > 0.16 && snare > 0.34 {
+                snare_dir = -snare_dir;
+                spill_swirl_vel += snare_dir * (0.52 * sens * snare.clamp(0.3, 1.2));
+                spill_burst_vel = spill_burst_vel.max(0.0) + (0.85 * sens * snare_rise.clamp(0.15, 0.7));
+            }
+            spill_burst_cd = (spill_burst_cd - dt).max(0.0);
+            let cur_phrase = (af.beat_pos / 16.0).floor().max(0.0) as u32;
+            if af.just_changed && f > 0 {
+                spill_burst_vel = spill_burst_vel.max(0.0) + 4.0 * sens.sqrt();
+                spill_swirl_vel += snare_dir * 1.25 * sens.sqrt();
+                spill_burst_cd = 1.4;
+                last_spill_phrase = cur_phrase;
+                if opts.auto_choreo {
+                    let lbl = song_map.section_label(ms.section_id as usize);
+                    let next_m = choreo_mask_for_section(lbl, ms.section_id, cur_mask);
+                    if next_m != cur_mask {
+                        prev_mask = cur_mask;
+                        cur_mask = next_m;
+                        morph_t = 0.0;
+                    }
+                }
+            } else if cur_phrase != last_spill_phrase && cur_phrase > 0 {
+                spill_burst_vel = spill_burst_vel.max(0.0) + 2.9 * sens.sqrt();
+                spill_swirl_vel += snare_dir * 0.80 * sens.sqrt();
+                spill_burst_cd = 1.2;
+                last_spill_phrase = cur_phrase;
+                // Also morph cleanly every 4-bar phrase in short/choreo exports so motion evolves!
+                if opts.auto_choreo && cur_phrase % 2 == 1 {
+                    let lbl = song_map.section_label(ms.section_id as usize);
+                    let next_m = choreo_mask_for_section(lbl, cur_phrase, cur_mask);
+                    if next_m != cur_mask {
+                        prev_mask = cur_mask;
+                        cur_mask = next_m;
+                        morph_t = 0.0;
+                    }
+                }
+            } else if spill_burst_cd <= 0.0
+                && (af.transition > 0.28 || (af.onset > 0.44 && (kick + snare) > 0.78))
+            {
+                spill_burst_vel = spill_burst_vel.max(0.0) + 2.4 * sens.sqrt();
+                spill_swirl_vel += snare_dir * 0.65 * sens.sqrt();
+                spill_burst_cd = 1.5;
+            }
+
+            if morph_t < 1.0 {
+                morph_t = (morph_t + dt * 1.05).min(1.0);
+            }
+
+            let accel = -4.6 * spill_burst - 3.7 * spill_burst_vel;
+            spill_burst_vel += accel * dt;
+            spill_burst = (spill_burst + spill_burst_vel * dt).clamp(0.0, 1.35);
+            spill_swirl += spill_swirl_vel * dt;
+            spill_swirl_vel *= (-dt * 1.85).exp();
+
+            let sid = crate::studies::study_info(bus.study_idx).shader_id;
+            let self_spin = cur_mask == 5 && (sid == 170 || sid == 171);
+            let mode_packed = cur_mask as f32 + if self_spin { 0.75 } else { 0.50 };
+            engine.player_mask_meta = [v_scale, mode_packed, sim_time, spill_swirl];
+            engine.player_mask_audio = [spill_bass, spill_flow, spill_energy, spill_burst];
+            engine.player_mask_morph = [prev_mask as f32, morph_t, if alpha_mode { 1.0 } else { 0.0 }, 0.0];
+        }
 
         let mut encoder = device.create_command_encoder(&Default::default());
         engine.encode_frame(&queue, &mut encoder, &out_view, &mut bus, &signals, &af, sim_time, [0.5, 0.5, 0.0]);
@@ -219,7 +440,8 @@ pub fn export_video(
     }
     let elapsed = t_start.elapsed().as_secs_f32();
     let eff_fps = total_frames as f32 / elapsed.max(0.01);
+    let fmt_tag = if alpha_mode { "ProRes 4444 Alpha" } else { "H.264 MP4" };
     Ok(format!(
-        "Exported {out_mp4} ({width}x{height} @ {fps}fps, {total_frames} frames in {elapsed:.1}s · {eff_fps:.0} fps)"
+        "Exported {out_path} ({fmt_tag}, {width}x{height} @ {fps}fps, {total_frames} frames in {elapsed:.1}s · {eff_fps:.0} fps)"
     ))
 }

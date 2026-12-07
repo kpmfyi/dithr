@@ -10,13 +10,22 @@ pub enum MenuAction {
     PrevTrack,
     NextTrack,
     OpenTrack,
+    ToggleLiveAudio,
+    Export1080p,
+    ExportSquare,
+    ExportVertical,
+    ExportAlphaProRes,
+    Export4k,
     NextVisual,
     PrevVisual,
     NextMask,
     SetMask(u32),
     ShufflePalette,
+    ToggleAutoChoreo,
     ToggleControlsHud,
     ToggleShellMode,
+    ToggleAlwaysOnTop,
+    ToggleLyrics,
     ToggleDiagnostics,
     ToggleFullscreen,
 }
@@ -112,6 +121,15 @@ pub fn install_macos_menu_bar() {
             10 => Some(MenuAction::ToggleShellMode),
             11 => Some(MenuAction::ToggleDiagnostics),
             12 => Some(MenuAction::ToggleFullscreen),
+            13 => Some(MenuAction::Export1080p),
+            14 => Some(MenuAction::Export4k),
+            15 => Some(MenuAction::ToggleLiveAudio),
+            16 => Some(MenuAction::ExportSquare),
+            17 => Some(MenuAction::ExportVertical),
+            18 => Some(MenuAction::ExportAlphaProRes),
+            19 => Some(MenuAction::ToggleAutoChoreo),
+            20 => Some(MenuAction::ToggleAlwaysOnTop),
+            21 => Some(MenuAction::ToggleLyrics),
             100..=110 => Some(MenuAction::SetMask((tag - 100) as u32)),
             _ => None,
         };
@@ -171,6 +189,13 @@ pub fn install_macos_menu_bar() {
         add_item(playback, target, "Next Track", "]", 3);
         add_sep(playback);
         add_item(playback, target, "Open Audio Track…", "o", 4);
+        add_item(playback, target, "Live System Audio (Spotify / Music)", "l", 15);
+        add_sep(playback);
+        add_item(playback, target, "Export 1080p60 MP4…", "e", 13);
+        add_item(playback, target, "Export Square 1:1 MP4…", "", 16);
+        add_item(playback, target, "Export Vertical 9:16 MP4…", "", 17);
+        add_item(playback, target, "Export Transparent Alpha (ProRes 4444)…", "E", 18);
+        add_item(playback, target, "Export 4K60 MP4…", "", 14);
 
         // Visuals Menu
         let visuals = make_submenu(main_menu, "Visuals");
@@ -179,6 +204,7 @@ pub fn install_macos_menu_bar() {
         add_item(visuals, target, "Shuffle Palette", "", 8);
         add_sep(visuals);
         add_item(visuals, target, "Cycle Shape Mask", "m", 7);
+        add_item(visuals, target, "Auto Shape Choreography", "c", 19);
         add_sep(visuals);
         add_item(visuals, target, "Shape: Liquid Spill", "", 100);
         add_item(visuals, target, "Shape: Shattered Prism", "", 101);
@@ -197,6 +223,8 @@ pub fn install_macos_menu_bar() {
         let view = make_submenu(main_menu, "View");
         add_item(view, target, "Toggle Controls Overlay", "k", 9);
         add_item(view, target, "Switch Player / Studio", "p", 10);
+        add_item(view, target, "Always on Top (Pin)", "t", 20);
+        add_item(view, target, "Show Synced Lyrics", "y", 21);
         add_sep(view);
         add_item(view, target, "Show Diagnostics", "i", 11);
         add_item(view, target, "Toggle Fullscreen", "f", 12);

@@ -17,6 +17,8 @@ struct CompParams {
     mask_meta: vec4<f32>,
     // (smoothed_bass, flow_phase, energy_tension, section_burst)
     mask_audio: vec4<f32>,
+    // (prev_mask_mode, morph_t [0..1], alpha_export [0 or 1], 0.0)
+    mask_morph: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: CompParams;
@@ -798,7 +800,7 @@ fn sd_pixel_erosion(p: vec2<f32>, half_sz: vec2<f32>, t: f32, event_id: f32, aud
     return max(bounds, (base_rad - thresh8) * min(rx, ry) * 0.55 + 2.5);
 }
 
-fn eval_player_mask(p: vec2<f32>, half_sz: vec2<f32>, body_h_pt: f32, full_aspect: f32, mode: u32, t: f32, event_id: f32, aud: vec4<f32>) -> f32 {
+fn eval_single_mask(p: vec2<f32>, half_sz: vec2<f32>, body_h_pt: f32, full_aspect: f32, mode: u32, t: f32, event_id: f32, aud: vec4<f32>) -> f32 {
     if (mode == 1u) {
         return sd_shattered_prism(p, half_sz, t, event_id, aud);
     } else if (mode == 2u) {
@@ -821,6 +823,21 @@ fn eval_player_mask(p: vec2<f32>, half_sz: vec2<f32>, body_h_pt: f32, full_aspec
         return sd_pixel_erosion(p, half_sz, t, event_id, aud);
     }
     return sd_liquid_spill(p, half_sz, t, event_id, aud);
+}
+
+fn eval_player_mask(p: vec2<f32>, half_sz: vec2<f32>, body_h_pt: f32, full_aspect: f32, mode: u32, t: f32, event_id: f32, aud: vec4<f32>) -> f32 {
+    let mt = clamp(u.mask_morph.y, 0.0, 1.0);
+    let prev_mode = u32(floor(u.mask_morph.x + 0.02));
+    if (mt < 0.998 && prev_mode != mode) {
+        let d0 = eval_single_mask(p, half_sz, body_h_pt, full_aspect, prev_mode, t, event_id, aud);
+        let d1 = eval_single_mask(p, half_sz, body_h_pt, full_aspect, mode, t, event_id, aud);
+        let k = smoothstep(0.0, 1.0, mt);
+        // Organic liquid-shear transition wave during mid-morph
+        let mid_arc = sin(k * 3.14159265);
+        let wave = spill_fbm(p * 0.022 + vec2<f32>(t * 0.55, -t * 0.35)) * 11.0 * mid_arc;
+        return mix(d0, d1, k) + wave;
+    }
+    return eval_single_mask(p, half_sz, body_h_pt, full_aspect, mode, t, event_id, aud);
 }
 
 /// Renders a genuine Apple macOS Tahoe Liquid Glass capsule SDF at `p_pt` with curved-lens
@@ -891,8 +908,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let full_aspect = full_sz_px.x / max(full_sz_px.y, 1.0);
     let body_h_px = u.mask_rect.y * 2.0 + 4.0 * scale;
 
-    let mask_mode = u32(floor(u.mask_meta.y + 0.05));
-    let self_spinning_media = fract(u.mask_meta.y) > 0.15;
+    let mask_mode = u32(floor(u.mask_meta.y + 0.02));
+    let mode_frac = fract(u.mask_meta.y);
+    let is_video_export = mode_frac >= 0.45;
+    let self_spinning_media = (mode_frac >= 0.15 && mode_frac < 0.45) || mode_frac >= 0.65;
 
     // In Player mode, uniformly center & scale shader sampling onto the sculpture's mask_rect so
     // Vinyl/CD spindle holes, Cassette sprockets, and all centered studies align 1:1 at every size!
@@ -1012,6 +1031,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Crisp hairline dark outer contour for clean separation on both light and dark macOS wallpapers
     let outer_hairline = smoothstep(-1.1, -0.1, d);
     body_col = mix(body_col, vec3<f32>(0.04, 0.05, 0.07), outer_hairline * 0.56);
+
+    // Clean Player-mode video export:
+    // - `mask_morph.z > 0.5`: True transparent RGBA (ProRes 4444 alpha channel, un-premultiplied)
+    // - otherwise: sleek dark obsidian backdrop with soft drop shadow and zero UI pills!
+    if (is_video_export) {
+        if (u.mask_morph.z > 0.5) {
+            return vec4<f32>(body_col, inside);
+        }
+        let bg = vec3<f32>(0.045, 0.048, 0.058);
+        let with_sh = bg * (1.0 - shadow_a);
+        let final_rgb = body_col * inside + with_sh * (1.0 - inside);
+        return vec4<f32>(final_rgb, 1.0);
+    }
 
     // Premultiplied alpha compositing: clipped shader silhouette over soft drop shadow
     var out_rgb = body_col * inside;

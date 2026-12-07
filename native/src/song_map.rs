@@ -35,6 +35,8 @@ pub struct SongMap {
     pub lyric_valence: Option<f32>,
     /// Optional lyric mood tag ("Euphoric", "Warm", "Nocturnal", "Melancholic", "Stark").
     pub lyric_mood: String,
+    /// Parsed time-synced lyric lines for kinetic display & video subtitle burn-in.
+    pub lyric_lines: Vec<crate::lyrics::LyricLine>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -522,6 +524,7 @@ impl SongMap {
             arousal,
             lyric_valence: None,
             lyric_mood: String::new(),
+            lyric_lines: Vec::new(),
         }
     }
 
@@ -548,10 +551,13 @@ impl SongMap {
     /// semantically labeled, downbeat-snapped song sections.
     pub fn apply_lrc(&mut self, lrc_text: &str, source_label: &str) -> bool {
         let lines = crate::lyrics::parse_lrc(lrc_text);
+        if !lines.is_empty() {
+            self.lyric_lines = lines.clone();
+        }
         let bar_s = if self.bar_sec > 0.5 { self.bar_sec } else { 2.0 };
         let grouped = crate::lyrics::group_lyrics_into_sections(&lines, self.duration_sec, bar_s);
         if grouped.len() < 2 {
-            return false;
+            return !lines.is_empty();
         }
         let mut starts: Vec<f32> = Vec::with_capacity(grouped.len());
         let mut labels: Vec<String> = Vec::with_capacity(grouped.len());

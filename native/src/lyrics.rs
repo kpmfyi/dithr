@@ -365,6 +365,181 @@ pub fn score_lyric_sentiment(lines: &[LyricLine]) -> (f32, &'static str) {
     (val, tag)
 }
 
+/// Returns `(current_line, optional_next_line, line_age_sec)` for kinetic lyric display.
+pub fn active_lyric_pair(lines: &[LyricLine], sec: f32) -> Option<(&str, Option<&str>, f32)> {
+    if lines.is_empty() || sec < 0.0 {
+        return None;
+    }
+    let idx = lines.partition_point(|l| l.time_sec <= sec + 0.08);
+    if idx == 0 {
+        return None;
+    }
+    let cur = &lines[idx - 1];
+    let age = (sec - cur.time_sec).max(0.0);
+    // Fade out cleanly during long instrumental breaks (> 8.5s since last lyric line)
+    if age > 8.5 {
+        return None;
+    }
+    let next = lines.get(idx).and_then(|n| {
+        if n.time_sec - cur.time_sec <= 9.0 {
+            Some(n.text.as_str())
+        } else {
+            None
+        }
+    });
+    Some((cur.text.as_str(), next, age))
+}
+
+/// Cleans a filename stem into a clean search query for LRCLIB (strips track numbers, brackets, underscores).
+pub fn clean_filename_query(stem: &str) -> String {
+    let mut s = stem.replace(['_', '.'], " ");
+    // Strip leading track numbers like "01 - " or "03 "
+    let trimmed = s.trim_start();
+    let digit_prefix = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digit_prefix > 0 && digit_prefix <= 3 {
+        let rest = trimmed[digit_prefix..].trim_start_matches([' ', '-', '.']);
+        if !rest.is_empty() {
+            s = rest.to_string();
+        }
+    }
+    // Strip parenthetical / bracketed noise like "(Official Audio)" or "[Remastered]"
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = (depth - 1).max(0),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn lyrics_cache_path(query: &str) -> Option<std::path::PathBuf> {
+    let slug: String = query
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(72)
+        .collect();
+    if slug.is_empty() {
+        return None;
+    }
+    let dir = Path::new("native/.local/lyrics_cache");
+    let _ = std::fs::create_dir_all(dir);
+    Some(dir.join(format!("{slug}.lrc")))
+}
+
+/// Automatically resolves synced lyrics without any manual user input:
+/// 1. Checks local cache (`native/.local/lyrics_cache/`)
+/// 2. Queries public LRCLIB API (free, no key)
+/// 3. Falls back to local `whisper-cli` audio transcription if an audio file + local ggml model exist.
+pub fn auto_resolve_lrc(query: &str, duration_sec: f32, audio_path: Option<&str>) -> Option<(String, String)> {
+    let clean_q = clean_filename_query(query);
+    if !clean_q.is_empty() {
+        if let Some(cp) = lyrics_cache_path(&clean_q) {
+            if let Ok(cached) = std::fs::read_to_string(&cp) {
+                if !cached.trim().is_empty() {
+                    return Some((clean_q, cached));
+                }
+            }
+        }
+        if let Ok((title, lrc)) = fetch_lrclib_synced(&clean_q, duration_sec) {
+            if let Some(cp) = lyrics_cache_path(&clean_q) {
+                let _ = std::fs::write(cp, &lrc);
+            }
+            return Some((title, lrc));
+        }
+    }
+    if let Some(path) = audio_path {
+        if let Some(lrc) = transcribe_with_local_whisper(path) {
+            return Some(("Whisper Auto-Transcript".into(), lrc));
+        }
+    }
+    None
+}
+
+/// Optional offline local speech-to-LRC transcription using Homebrew `whisper-cli` when a ggml model is present.
+pub fn transcribe_with_local_whisper(audio_path: &str) -> Option<String> {
+    let whisper = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli", "whisper-cli"]
+        .into_iter()
+        .find(|p| *p == "whisper-cli" || Path::new(p).exists())?;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let model_candidates = [
+        "native/.local/ggml-base.en.bin".to_string(),
+        "native/.local/ggml-small.en.bin".to_string(),
+        "native/.local/ggml-tiny.en.bin".to_string(),
+        "native/.local/ggml-base.bin".to_string(),
+        format!("{home}/.cache/whisper/ggml-base.en.bin"),
+        format!("{home}/.cache/whisper/ggml-tiny.en.bin"),
+        "/opt/homebrew/share/whisper-cpp/ggml-base.en.bin".to_string(),
+    ];
+    let model = model_candidates.into_iter().find(|p| Path::new(p).exists())?;
+
+    let tmp_wav = "/tmp/dithr_whisper_in.wav";
+    let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"]
+        .into_iter()
+        .find(|p| *p == "ffmpeg" || Path::new(p).exists())?;
+    let dec = Command::new(ffmpeg)
+        .args(["-v", "error", "-y", "-i", audio_path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", tmp_wav])
+        .status()
+        .ok()?;
+    if !dec.success() {
+        return None;
+    }
+    let out_base = "/tmp/dithr_whisper_out";
+    let status = Command::new(whisper)
+        .args(["-m", &model, "-f", tmp_wav, "-olrc", "-of", out_base, "-np"])
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    let lrc_path = format!("{out_base}.lrc");
+    std::fs::read_to_string(lrc_path).ok().filter(|s| !s.trim().is_empty())
+}
+
+fn fmt_ass_time(sec: f32) -> String {
+    let cs = (sec.max(0.0) * 100.0).round() as u32;
+    let h = cs / 360000;
+    let m = (cs / 6000) % 60;
+    let s = (cs / 100) % 60;
+    let rem = cs % 100;
+    format!("{h}:{m:02}:{s:02}.{rem:02}")
+}
+
+/// Writes an editorial ASS subtitle script for burning synced kinetic lyrics cleanly into video exports.
+pub fn write_ass_subtitles(lines: &[LyricLine], width: u32, height: u32, out_path: &Path) -> Result<(), String> {
+    if lines.is_empty() {
+        return Err("No synced lyrics to write".into());
+    }
+    let font_sz = ((height as f32 * 0.036).round() as u32).clamp(24, 72);
+    let margin_v = ((height as f32 * 0.065).round() as u32).clamp(32, 160);
+    let mut ass = format!(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {width}\nPlayResY: {height}\nWrapStyle: 0\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: DithrLyric,Helvetica Neue,{font_sz},&H00F8FAFC,&H00FFFFFF,&H600B0C0F,&H880B0C0F,1,0,0,0,100,100,1.2,0,1,2.2,0,2,48,48,{margin_v},1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    );
+    for (i, ln) in lines.iter().enumerate() {
+        let t0 = ln.time_sec;
+        let t1 = lines
+            .get(i + 1)
+            .map(|n| n.time_sec.min(t0 + 6.5))
+            .unwrap_or(t0 + 4.5)
+            .max(t0 + 0.6);
+        let safe = ln.text.replace('\n', " ").replace('{', "(").replace('}', ")");
+        ass.push_str(&format!(
+            "Dialogue: 0,{},{},DithrLyric,,0,0,0,,{{\\fad(140,180)}}{}\n",
+            fmt_ass_time(t0),
+            fmt_ass_time(t1),
+            safe
+        ));
+    }
+    std::fs::write(out_path, ass).map_err(|e| format!("Failed to write ASS subtitles: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -314,9 +314,16 @@ impl MusicPlayer {
                 }
             }
             let _ = map.apply_lrc(&lrc, "Synced Lyrics + Beat Grid");
-        } else if let Some(ref tag_q) = display_title {
-            // 2. If the file has embedded artist/title tags, fetch synced lyrics automatically
-            if let Ok((title, lrc)) = crate::lyrics::fetch_lrclib_synced(tag_q, map.duration_sec) {
+        } else {
+            // 2. Auto-resolve synced lyrics (cache -> LRCLIB -> local whisper-cli) without manual input!
+            let auto_q = display_title.clone().unwrap_or_else(|| {
+                Path::new(trimmed)
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            });
+            if let Some((title, lrc)) = crate::lyrics::auto_resolve_lrc(&auto_q, map.duration_sec, Some(trimmed)) {
                 if map.apply_lrc(&lrc, &format!("Lyrics ({title})")) {
                     let _ = std::fs::write(Path::new(trimmed).with_extension("lrc"), &lrc);
                 }
