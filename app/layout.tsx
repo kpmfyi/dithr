@@ -11,5 +11,5 @@ export const metadata: Metadata = {
   twitter: { card: 'summary_large_image', images: ['/og.png'] },
   description: 'A free generator for animated, crisp-pixel shaders. Roll a study and a palette, tune it, then export PNG, video, React or plain JavaScript. One hundred studies and 1000 palettes.',
 };
-export const viewport: Viewport = { themeColor: '#242424', colorScheme: 'dark' };
+export const viewport: Viewport = { themeColor: '#1e1e1e', colorScheme: 'dark' };
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) { return <html lang="en"><body>{children}</body></html>; }

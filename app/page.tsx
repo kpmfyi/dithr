@@ -38,6 +38,7 @@ export default function Studio() {
   const [paletteFilter, setPaletteFilter] = useState<PaletteFilter>(emptyFilter);
   const pool = useMemo(() => applyFilter(paletteFilter), [paletteFilter]);
   const [drawer, setDrawer] = useState<null | 'studies' | 'palettes' | 'export'>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [tab, setTab] = useState<'shape' | 'color' | 'frame'>('shape');
   const [rollLog, setRollLog] = useState<Recipe[]>([]);
   const [saved, setSaved] = useState<Recipe[]>([]);
@@ -51,7 +52,9 @@ export default function Studio() {
   const [hydrated, setHydrated] = useState(false);
   const [time, setTime] = useState(recipe.time);
   const [output, setOutput] = useState<OutputSettings>({ width: 1920, height: 1280, animate: true, backend: 'auto' });
-  const [previewEdge, setPreviewEdge] = useState(960);
+  const [previewEdge, setPreviewEdge] = useState(800);
+  const [fpsCap, setFpsCap] = useState<30 | 60>(30);
+  const [focused, setFocused] = useState(true);
   const [record, setRecord] = useState<RecordState>({ phase: 'idle', progress: 0 });
   const [videoType, setVideoType] = useState<readonly [string, string] | null>(null);
   const previewSettings = useRef({ output, previewEdge });
@@ -60,12 +63,16 @@ export default function Studio() {
   const recording = useRef<{ stop: () => void } | null>(null);
   const canvas = useRef<HTMLCanvasElement | null>(null);
   const frame = useRef<HTMLDivElement>(null);
+  const timeOut = useRef<HTMLOutputElement>(null);
   const runtime = useRef<Runtime | null>(null);
   const current = useRef(recipe);
   const clock = useRef(recipe.time);
   const renderedRecipe = useRef<Recipe | null>(null);
   const seek = useRef(false);
-  useLayoutEffect(() => { current.current = recipe; previewSettings.current = { output, previewEdge }; });
+  const switchToken = useRef(0);
+  const switching = useRef(false);
+  const activeTab = useRef(tab);
+  useLayoutEffect(() => { current.current = recipe; previewSettings.current = { output, previewEdge }; activeTab.current = tab; });
   const info = families[recipe.family];
   const theme = useMemo(() => paletteTheme(recipe.palette), [recipe.palette]);
   const themeStyle = { '--p0': theme.roles[0], '--p1': theme.roles[1], '--p2': theme.roles[2], '--p3': theme.roles[3], '--p4': theme.roles[4], '--accent': theme.accent, '--on-accent': theme.onAccent, '--accent-text': theme.accentText } as CSSProperties;
@@ -111,9 +118,11 @@ export default function Studio() {
       renderedRecipe.current = current.current;
       const resize = () => {
         if (!frame.current || exporting.current) return;
-        const { output, previewEdge } = previewSettings.current;
-        const ratio = previewEdge / Math.max(output.width, output.height);
-        instance.resize(Math.max(1, Math.round(output.width * ratio)), Math.max(1, Math.round(output.height * ratio)));
+        const { previewEdge } = previewSettings.current;
+        const rect = frame.current.getBoundingClientRect();
+        const w = Math.max(1, rect.width), h = Math.max(1, rect.height);
+        const ratio = previewEdge / Math.max(w, h);
+        instance.resize(Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio)));
         instance.render(clock.current);
       };
       resizePreview.current = resize; resize(); observer = new ResizeObserver(resize); observer.observe(frame.current!);
@@ -123,30 +132,71 @@ export default function Studio() {
   }, [backend, hydrated]);
   useEffect(() => { canvas.current?.setAttribute('aria-label', `${info.name} animated shader`); }, [info.name, ready]);
   useEffect(() => { resizePreview.current?.(); }, [output.width, output.height, previewEdge]);
+  // Pause GPU rendering automatically when the window loses focus to save battery.
+  useEffect(() => {
+    const onFocus = () => setFocused(true), onBlur = () => setFocused(false);
+    window.addEventListener('focus', onFocus); window.addEventListener('blur', onBlur);
+    return () => { window.removeEventListener('focus', onFocus); window.removeEventListener('blur', onBlur); };
+  }, []);
   useEffect(() => {
     const previous = renderedRecipe.current;
     const jump = seek.current || !previous || previous.family !== recipe.family || previous.id !== recipe.id || previous.time !== recipe.time;
-    const changed = !previous || previous.family !== recipe.family || previous.seed !== recipe.seed || previous.time !== recipe.time || JSON.stringify(previous.parameters) !== JSON.stringify(recipe.parameters) || JSON.stringify(previous.palette) !== JSON.stringify(recipe.palette);
+    const rebuild = !previous || previous.family !== recipe.family || previous.palette.length !== recipe.palette.length;
+    const changed = rebuild || previous.seed !== recipe.seed || previous.time !== recipe.time || JSON.stringify(previous.parameters) !== JSON.stringify(recipe.parameters) || JSON.stringify(previous.palette) !== JSON.stringify(recipe.palette);
     renderedRecipe.current = recipe; seek.current = false;
     if (!changed && !jump) return; // Renaming must not restart the feedback.
-    if (jump) { clock.current = recipe.time; setTime(recipe.time); }
-    try { runtime.current?.setRecipe(recipe); runtime.current?.render(clock.current); }
-    catch (e) { setError((e as Error).message); }
+    if (jump) {
+      clock.current = recipe.time; setTime(recipe.time);
+      if (timeOut.current) timeOut.current.textContent = `${recipe.time.toFixed(2)} s`;
+    }
+    const inst = runtime.current;
+    if (!inst) return;
+    if (!rebuild) {
+      // Same shader graph: update uniforms synchronously so sliders and color pickers feel instant.
+      try { inst.setRecipe(recipe); inst.render(clock.current); }
+      catch (e) { setError((e as Error).message); }
+      return;
+    }
+    // New shader family or palette size: yield 1 frame so the UI updates immediately,
+    // cancel any superseded rapid rolls, and compile asynchronously before rendering.
+    const token = ++switchToken.current;
+    switching.current = true;
+    const raf = requestAnimationFrame(() => {
+      if (token !== switchToken.current || runtime.current !== inst) return;
+      try { inst.setRecipe(recipe); } catch (e) { switching.current = false; setError((e as Error).message); return; }
+      void inst.compile().then(() => {
+        if (token !== switchToken.current || runtime.current !== inst) return;
+        inst.render(clock.current);
+        switching.current = false;
+      }).catch(e => {
+        if (token === switchToken.current) { switching.current = false; setError((e as Error).message); }
+      });
+    });
+    return () => cancelAnimationFrame(raf);
   }, [recipe]);
   useEffect(() => {
-    if (!ready || !playing || busy || record.phase !== 'idle') return;
-    let request = 0, previous = performance.now(), display = 0;
+    if (!ready || !playing || busy || drawer !== null || !focused || record.phase !== 'idle') return;
+    let request = 0, previous = performance.now(), lastRender = 0, display = 0;
+    const minInterval = 1000 / fpsCap;
     const tick = (now: number) => {
-      if (!document.hidden) {
-        clock.current = advanceTime(current.current.family, clock.current, Math.min((now - previous) / 1000, .05));
+      if (!document.hidden && !switching.current && current.current.parameters.speed > 0 && now - lastRender >= minInterval - 1) {
+        const dt = Math.min((now - previous) / 1000, .08);
+        previous = now; lastRender = now;
+        clock.current = advanceTime(current.current.family, clock.current, dt);
         try { runtime.current?.render(clock.current); } catch (e) { setError((e as Error).message); setPlaying(false); return; }
-        if (now - display > 150) { setTime(clock.current); display = now; }
+        if (now - display > 180) {
+          display = now;
+          if (timeOut.current) timeOut.current.textContent = `${clock.current.toFixed(2)} s`;
+          if (activeTab.current === 'frame') setTime(clock.current);
+        }
+      } else if (document.hidden || switching.current || current.current.parameters.speed === 0) {
+        previous = now;
       }
-      previous = now; request = requestAnimationFrame(tick);
+      request = requestAnimationFrame(tick);
     };
     request = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(request);
-  }, [playing, ready, busy, record.phase]);
+  }, [playing, ready, busy, drawer, focused, fpsCap, record.phase]);
 
   const choose = useCallback((next: Recipe) => { end(); seek.current = true; setRecipe(validateRecipe(next)); }, [end, setRecipe]);
   const travel = useCallback((direction: 'undo' | 'redo') => { seek.current = true; history[direction](); }, [history]);
@@ -178,6 +228,7 @@ export default function Studio() {
     setBusy(true); setPlaying(false);
     try {
       exporting.current = true;
+      runtime.current.setRecipe(recipe);
       runtime.current.resize(output.width, output.height);
       let blob = await runtime.current.capture(recipe.time);
       clock.current = recipe.time; setTime(recipe.time);
@@ -196,6 +247,7 @@ export default function Studio() {
     const target = canvas.current, instance = runtime.current;
     if (!target || !instance || !videoType || record.phase !== 'idle') return;
     setPlaying(false); exporting.current = true;
+    instance.setRecipe(recipe);
     instance.resize(output.width, output.height);
     const stream = target.captureStream(fps);
     const recorder = new MediaRecorder(stream, { mimeType: videoType[0], videoBitsPerSecond: Math.round(Math.min(40e6, Math.max(6e6, output.width * output.height * fps * .12))) });
@@ -243,47 +295,61 @@ export default function Studio() {
   });
 
   const tabs = ['shape', 'color', 'frame'] as const;
-  return <div className="studio" style={themeStyle}>
+  return <div className={`studio${inspectorOpen ? '' : ' inspector-hidden'}`} style={themeStyle}>
     <header className="topbar">
-      {/* A full reload is intentional: it starts a fresh session with a new random study. */}
-      {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
-      <a className="wordmark" href="/" aria-label="Dithr, start over"><span className="wordmark-pixels" aria-hidden="true">{Array.from({ length: 9 }, (_, i) => <i key={i}/>)}</span><span className="wordmark-text">dithr</span></a>
-      <nav className="topnav" aria-label="Browse">
-        <button className="btn" aria-expanded={drawer === 'studies'} onClick={() => setDrawer('studies')}>Studies <span className="count">{presets.length}</span></button>
-        <button className="btn" aria-expanded={drawer === 'palettes'} onClick={() => setDrawer('palettes')}>Palettes <span className="count">{palettePresets.length}</span></button>
-        <a className="btn" href={`/demos?study=${recipe.family}`}>In context</a>
-      </nav>
-      <div className="topactions">
+      <div className="hud-island top-left-island">
+        {/* A full reload is intentional: it starts a fresh session with a new random study. */}
+        {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+        <a className="wordmark" href="/" aria-label="Dithr, start over"><span className="wordmark-pixels" aria-hidden="true">{Array.from({ length: 9 }, (_, i) => <i key={i}/>)}</span><span className="wordmark-text">dithr</span></a>
+        <span className="hud-sep" aria-hidden="true"/>
+        <nav className="topnav" aria-label="Browse">
+          <button className="btn" aria-expanded={drawer === 'studies'} onClick={() => setDrawer('studies')}>Studies <span className="count">{presets.length}</span></button>
+          <button className="btn" aria-expanded={drawer === 'palettes'} onClick={() => setDrawer('palettes')}>Palettes <span className="count">{palettePresets.length}</span></button>
+          <a className="btn" href={`/demos?study=${recipe.family}`}>In context</a>
+        </nav>
+      </div>
+      <div className="hud-island topactions">
         <button className="btn" onClick={share} title="Copy a link to this exact recipe"><Icon name="link"/><span className="label">Share</span></button>
         <button className="btn" onClick={save} disabled={busy} aria-label="Save preset" title="Save to this device (Ctrl/⌘ S)"><Icon name={saved.some(s => s.family === recipe.family && s.seed === recipe.seed && JSON.stringify(s.palette) === JSON.stringify(recipe.palette) && JSON.stringify(s.parameters) === JSON.stringify(recipe.parameters)) ? 'saved' : 'save'}/><span className="label">Save</span></button>
         <button className="btn btn-fill" onClick={() => { end(); setDrawer('export'); }} aria-label="Export"><Icon name="download"/><span className="label">Export</span></button>
+        <span className="hud-sep desktop-only" aria-hidden="true"/>
+        <button className="btn icon-btn desktop-only" aria-pressed={inspectorOpen} aria-label={inspectorOpen ? 'Hide inspector' : 'Show inspector'} title={inspectorOpen ? 'Hide inspector' : 'Show inspector'} onClick={() => setInspectorOpen(v => !v)}><Icon name={inspectorOpen ? 'right' : 'left'}/></button>
       </div>
     </header>
     <main className="workspace">
       <div className="stage-column">
         <section className="stage" aria-label="Shader preview">
-          <div className="stage-fit">
-            <div className="canvas-frame" ref={frame} style={{ '--ratio': output.width / output.height } as CSSProperties}>
-              {!ready && !error && <div className="canvas-note">Starting the renderer…</div>}
-              {error && <div className="canvas-note"><strong>This study could not render.</strong><p>{error}</p><button className="btn" onClick={() => setBackend('webgl2')}>Try WebGL2</button></div>}
-              {record.phase !== 'idle' && <div className="recording-badge"><i/>Recording {Math.round(record.progress * 100)}%</div>}
-            </div>
+          <div className="canvas-frame" ref={frame}>
+            {!ready && !error && <div className="canvas-note">Starting the renderer…</div>}
+            {error && <div className="canvas-note"><strong>This study could not render.</strong><p>{error}</p><button className="btn" onClick={() => setBackend('webgl2')}>Try WebGL2</button></div>}
+            {record.phase !== 'idle' && <div className="recording-badge"><i/>Recording {Math.round(record.progress * 100)}%</div>}
           </div>
         </section>
-        <div className="identity">
-          <div className="identity-name"><h1>{info.name}</h1><p><span className="series-name">{seriesOf(recipe.family)?.name ?? 'Archive'}</span> {info.subtitle}</p></div>
-          <div className="stepper"><button className="btn icon-btn" aria-label="Previous study" title="Previous study, keeping your colors (←)" disabled={busy} onClick={() => navigate(-1)}><Icon name="left"/></button><output className="tabular">{info.number} / {presets.length}</output><button className="btn icon-btn" aria-label="Next study" title="Next study, keeping your colors (→)" disabled={busy} onClick={() => navigate(1)}><Icon name="right"/></button></div>
-          <div className="transport">
-            <button className="btn icon-btn" disabled={!ready || busy || record.phase !== 'idle'} aria-label={playing ? 'Pause animation' : 'Play animation'} title="Play or pause (K)" onClick={() => { setTime(clock.current); setPlaying(p => !p); }}><Icon name={playing ? 'pause' : 'play'}/></button>
-            <output className="tabular">{time.toFixed(2)} s</output>
-            <button className="btn icon-btn" aria-label="Full screen" title="Full screen (F)" onClick={fullscreen}><Icon name="expand"/></button>
+        <div className="deck">
+          <PaletteRail colors={recipe.palette} className="stage-rail"/>
+          <div className="identity">
+            <div className="identity-name">
+              <div className="identity-title-row">
+                <span className="study-index tabular">{info.number}</span>
+                <h1>{info.name}</h1>
+                <span className="series-name">{seriesOf(recipe.family)?.name ?? 'Archive'}</span>
+              </div>
+              <p>{info.subtitle}</p>
+            </div>
+            <div className="stepper"><button className="btn icon-btn" aria-label="Previous study" title="Previous study, keeping your colors (←)" disabled={busy} onClick={() => navigate(-1)}><Icon name="left"/></button><output className="tabular">{info.number} / {presets.length}</output><button className="btn icon-btn" aria-label="Next study" title="Next study, keeping your colors (→)" disabled={busy} onClick={() => navigate(1)}><Icon name="right"/></button></div>
+            <div className="transport">
+              <button className="btn icon-btn" disabled={!ready || busy || record.phase !== 'idle'} aria-label={playing ? 'Pause animation' : 'Play animation'} title="Play or pause (K)" onClick={() => { setTime(clock.current); setPlaying(p => !p); }}><Icon name={playing ? 'pause' : 'play'}/></button>
+              <output ref={timeOut} className="tabular">{time.toFixed(2)} s</output>
+              <button className="btn fps-btn" aria-label={`Preview frame rate ${fpsCap} fps`} title="Toggle live preview frame rate (30 fps saves battery)" onClick={() => setFpsCap(f => f === 30 ? 60 : 30)}>{fpsCap}Hz</button>
+              <button className="btn icon-btn" aria-label="Full screen" title="Full screen (F)" onClick={fullscreen}><Icon name="expand"/></button>
+            </div>
           </div>
-        </div>
-        <div className="rollbar">
-          <button className="roll-button" onClick={doRoll} disabled={busy || !canRoll || record.phase !== 'idle'} aria-keyshortcuts="Space R" title="Roll a new variation (Space)"><span className="roll-label">Roll</span><span className="roll-key" aria-hidden="true">Space</span></button>
-          <fieldset className="scope"><legend>Changes</legend>{scopeNames.map(([key, name, hint]) => <button key={key} className="btn" aria-pressed={scope[key]} title={hint} onClick={() => setScope(s => ({ ...s, [key]: !s[key] }))}>{name}</button>)}</fieldset>
-          <div className="history"><button className="btn icon-btn" aria-label="Undo recipe change" title="Undo (Ctrl/⌘ Z)" disabled={busy || !history.canUndo} onClick={() => travel('undo')}><Icon name="undo"/></button><button className="btn icon-btn" aria-label="Redo recipe change" title="Redo (Shift Ctrl/⌘ Z)" disabled={busy || !history.canRedo} onClick={() => travel('redo')}><Icon name="redo"/></button></div>
-          {rollLog.length > 1 && <div className="roll-log" aria-label="Recent rolls">{rollLog.map(r => <button key={`${r.id}-${r.palette.join('')}`} aria-current={r.id === recipe.id && JSON.stringify(r.palette) === JSON.stringify(recipe.palette)} aria-label={`Return to ${r.name}`} title={r.name} onClick={() => choose(r)}><PaletteRail colors={r.palette}/><span className="tabular">{families[r.family].number}</span></button>)}</div>}
+          <div className="rollbar">
+            <button className="roll-button" onClick={doRoll} disabled={busy || !canRoll || record.phase !== 'idle'} aria-keyshortcuts="Space R" title="Roll a new variation (Space)"><Icon name="dice" size={14}/><span className="roll-label">Roll</span><span className="roll-key" aria-hidden="true">Space</span></button>
+            <fieldset className="scope"><legend>Changes</legend>{scopeNames.map(([key, name, hint]) => <button key={key} className="btn" aria-pressed={scope[key]} title={hint} onClick={() => setScope(s => ({ ...s, [key]: !s[key] }))}>{name}</button>)}</fieldset>
+            <div className="history"><button className="btn icon-btn" aria-label="Undo recipe change" title="Undo (Ctrl/⌘ Z)" disabled={busy || !history.canUndo} onClick={() => travel('undo')}><Icon name="undo"/></button><button className="btn icon-btn" aria-label="Redo recipe change" title="Redo (Shift Ctrl/⌘ Z)" disabled={busy || !history.canRedo} onClick={() => travel('redo')}><Icon name="redo"/></button></div>
+            {rollLog.length > 1 && <div className="roll-log" aria-label="Recent rolls">{rollLog.map(r => <button key={`${r.id}-${r.palette.join('')}`} aria-current={r.id === recipe.id && JSON.stringify(r.palette) === JSON.stringify(recipe.palette)} aria-label={`Return to ${r.name}`} title={r.name} onClick={() => choose(r)}><PaletteRail colors={r.palette}/><span className="tabular">{families[r.family].number}</span></button>)}</div>}
+          </div>
         </div>
       </div>
       <aside className="tune" aria-label="Tune">

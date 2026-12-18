@@ -15,7 +15,13 @@ export async function createSeedbank(canvas: HTMLCanvasElement, input: Recipe, b
   renderer.outputColorSpace = SRGBColorSpace;
   renderer.toneMapping = NoToneMapping;
   renderer.setPixelRatio(1);
+  type EffectInstance = ReturnType<typeof createEffect>;
+  const CACHE_LIMIT = 8;
+  const cacheKey = (r: Recipe) => `${r.family}:${r.palette.length}`;
+  const cache = new Map<string, { effect: EffectInstance; compiled: boolean; width: number; height: number }>();
   let effect = createEffect(recipe);
+  let activeKey = cacheKey(recipe);
+  cache.set(activeKey, { effect, compiled: false, width: 0, height: 0 });
   const scene = new Scene();
   const camera = new OrthographicCamera(-1, 1, 1, -1, 0, 2);
   camera.position.z = 1;
@@ -39,13 +45,35 @@ export async function createSeedbank(canvas: HTMLCanvasElement, input: Recipe, b
     setRecipe(input: Recipe) {
       alive();
       const next = validateRecipe(input);
-      if (next.family !== recipe.family || next.palette.length !== recipe.palette.length) {
-        const old = effect;
-        effect = createEffect(next);
+      const key = cacheKey(next);
+      if (key !== activeKey) {
+        let entry = cache.get(key);
+        if (entry) {
+          // Promote in LRU order and update uniforms in place without recompiling.
+          cache.delete(key);
+          cache.set(key, entry);
+          effect = entry.effect;
+          effect.update(next);
+        } else {
+          effect = createEffect(next);
+          entry = { effect, compiled: false, width: 0, height: 0 };
+          cache.set(key, entry);
+          if (cache.size > CACHE_LIMIT) {
+            const oldestKey = cache.keys().next().value!;
+            const oldest = cache.get(oldestKey)!;
+            cache.delete(oldestKey);
+            oldest.effect.feedback?.dispose();
+            oldest.effect.material.dispose();
+          }
+        }
+        activeKey = key;
         effect.uniforms.aspect.value = canvas.width / canvas.height;
         mesh.material = effect.material;
-        effect.feedback?.resize(canvas.width, canvas.height);
-        old.feedback?.dispose(); old.material.dispose();
+        if (entry.width !== canvas.width || entry.height !== canvas.height) {
+          effect.feedback?.resize(canvas.width, canvas.height);
+          entry.width = canvas.width;
+          entry.height = canvas.height;
+        }
       } else effect.update(next);
       recipe = next;
     },
@@ -54,7 +82,11 @@ export async function createSeedbank(canvas: HTMLCanvasElement, input: Recipe, b
       if (![width, height].every(n => Number.isInteger(n) && n >= 1 && n <= 2048)) throw new Error('Render size must be 1–2048 pixels per side.');
       renderer.setSize(width, height, false);
       effect.uniforms.aspect.value = width / height;
-      effect.feedback?.resize(width, height);
+      const entry = cache.get(activeKey);
+      if (!entry || entry.width !== width || entry.height !== height) {
+        effect.feedback?.resize(width, height);
+        if (entry) { entry.width = width; entry.height = height; }
+      }
     },
     render(time: number) {
       alive();
@@ -63,7 +95,14 @@ export async function createSeedbank(canvas: HTMLCanvasElement, input: Recipe, b
       effect.feedback?.advance(renderer, time);
       renderer.render(scene, camera);
     },
-    async compile() { alive(); await effect.feedback?.compile(renderer); await renderer.compileAsync(scene, camera); },
+    async compile() {
+      alive();
+      const entry = cache.get(activeKey);
+      if (entry?.compiled) return;
+      await effect.feedback?.compile(renderer);
+      await renderer.compileAsync(scene, camera);
+      if (entry) entry.compiled = true;
+    },
     async capture(time = recipe.time) {
       runtime.render(time);
       return new Promise<Blob>((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('PNG export failed.')), 'image/png'));
@@ -88,7 +127,14 @@ export async function createSeedbank(canvas: HTMLCanvasElement, input: Recipe, b
       const info = native.device?.adapterInfo;
       return { ...effect.feedback?.environment(), backend: actualBackend, fallbackReason, browser: navigator.userAgent, width: canvas.width, height: canvas.height, pixelRatio: 1, adapter: gl ? (ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER))) : info ? `${info.vendor} ${info.architecture} ${info.device} ${info.description}`.trim() : 'not exposed' };
     },
-    dispose() { if (disposed) return; disposed = true; effect.feedback?.dispose(); effect.material.dispose(); geometry.dispose(); renderer.dispose(); },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const entry of cache.values()) { entry.effect.feedback?.dispose(); entry.effect.material.dispose(); }
+      cache.clear();
+      geometry.dispose();
+      renderer.dispose();
+    },
   };
   try {
     runtime.resize(960, 640);

@@ -4,11 +4,12 @@ import { useEffect, useRef } from 'react';
 /** Maker credit, shown under the tune panel and at the foot of /demos. */
 export const MAKER_URL = 'https://kpm.fyi';
 
-const CELL = 7; // CSS pixels per mosaic cell
+const CELL = 4; // CSS pixels per mosaic cell
 const NEUTRAL = ['#2a2a2a', '#3a3a3a', '#555555', '#7a7a7a', '#a3a3a3'];
 const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
-/** A slowly drifting, ordered-dither band field painted with the active palette. */
+/** Ordered-dither band field painted with the active palette. Static at rest
+ * (0% idle CPU/battery) and gently animates only while hovered. */
 function paint(canvas: HTMLCanvasElement, colors: readonly string[], t: number) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -24,6 +25,7 @@ function paint(canvas: HTMLCanvasElement, colors: readonly string[], t: number) 
 
 export function SiteCredit({ className = '', palette }: { className?: string; palette?: readonly string[] }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const active = useRef(false);
   const key = palette?.join('') ?? '';
   useEffect(() => {
     const el = canvas.current;
@@ -32,11 +34,19 @@ export function SiteCredit({ className = '', palette }: { className?: string; pa
     const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
     let t = 0, timer = 0;
     const size = () => { el.width = Math.max(1, Math.ceil(el.clientWidth / CELL)); el.height = Math.max(1, Math.ceil(el.clientHeight / CELL)); paint(el, colors, t); };
-    const tick = () => { if (!document.hidden) { t += .12; paint(el, colors, t); } };
+    const start = () => {
+      if (still || timer) return;
+      timer = window.setInterval(() => { if (!document.hidden && active.current) { t += .14; paint(el, colors, t); } }, 120);
+    };
+    const stop = () => { if (timer) { clearInterval(timer); timer = 0; } };
     size();
     const observer = new ResizeObserver(size); observer.observe(el);
-    if (!still) timer = window.setInterval(tick, 120);
-    return () => { observer.disconnect(); clearInterval(timer); };
+    const parent = el.parentElement;
+    const onEnter = () => { active.current = true; start(); };
+    const onLeave = () => { active.current = false; stop(); };
+    parent?.addEventListener('pointerenter', onEnter);
+    parent?.addEventListener('pointerleave', onLeave);
+    return () => { observer.disconnect(); stop(); parent?.removeEventListener('pointerenter', onEnter); parent?.removeEventListener('pointerleave', onLeave); };
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
   return <div className={`site-credit ${className}`}>
     <canvas ref={canvas} className="credit-field" aria-hidden="true"/>
