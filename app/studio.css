@@ -27,8 +27,8 @@
   --radius: 5px;
   --radius-lg: 8px;
   --tune: 326px;
-  --gap: 12px;
-  --bar: 46px;
+  --gap: 10px;
+  --bar: 48px;
   --ease: cubic-bezier(0.2, 0, 0, 1);
   color-scheme: dark;
   font-family: var(--sans);
@@ -36,7 +36,8 @@
   line-height: 1.45;
   color: var(--text);
   background: var(--void);
-  position: relative;
+  display: grid;
+  grid-template-rows: var(--bar) minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
@@ -52,12 +53,18 @@ html:has(.studio), body:has(.studio) { margin: 0; background: #0c0c0c; }
 .studio .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .studio .tabular { font-variant-numeric: tabular-nums; }
 
-/* Full-bleed shader canvas — fills the entire viewport with zero letterboxing */
+/* Bounded shader viewport card — keeps GPU fill-rate fast on slower devices
+ * while still filling its frame cleanly with zero letterboxing; Full screen (F)
+ * expands it to the full display on demand. */
 .stage {
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  background: var(--void);
+  position: relative;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--surround);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .5), 0 10px 28px rgba(0, 0, 0, .45);
   overflow: hidden;
 }
 .canvas-frame {
@@ -74,7 +81,7 @@ html:has(.studio), body:has(.studio) { margin: 0; background: #0c0c0c; }
   display: block;
   image-rendering: pixelated;
 }
-.canvas-frame:fullscreen { width: 100vw !important; height: 100dvh !important; background: #000; }
+.canvas-frame:fullscreen { width: 100vw !important; height: 100dvh !important; background: #000; border-radius: 0; }
 .canvas-frame:fullscreen canvas { object-fit: contain; }
 .canvas-note {
   position: absolute; inset: 0; display: grid; place-content: center; gap: 12px;
@@ -83,39 +90,27 @@ html:has(.studio), body:has(.studio) { margin: 0; background: #0c0c0c; }
 .canvas-note strong { color: var(--text); font-size: 15px; }
 .canvas-note .btn { justify-self: center; }
 .recording-badge {
-  position: fixed; top: 68px; left: 50%; transform: translateX(-50%); z-index: 15;
+  position: absolute; top: 12px; left: 12px; z-index: 5;
   display: flex; align-items: center; gap: 8px; padding: 6px 12px;
-  background: rgba(12, 12, 12, .88); border: 1px solid rgba(255, 59, 48, .45);
+  background: rgba(12, 12, 12, .9); border: 1px solid rgba(255, 59, 48, .45);
   color: #fff; font: 500 11.5px/1 var(--mono); border-radius: 999px;
-  backdrop-filter: blur(14px); box-shadow: 0 8px 24px rgba(0, 0, 0, .55);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .55);
 }
 .recording-badge i { width: 7px; height: 7px; border-radius: 1px; background: #ff3b30; box-shadow: 0 0 8px #ff3b30; }
 
-/* Shared smoked-glass instrument surface with intricate 1px corner reticles.
- * Lightweight blur (8px, no saturate pass) + paint containment keeps GPU
- * compositor cost low over the live full-bleed shader. */
+/* Precision neutral hardware surfaces — no live-canvas backdrop blur overhead */
 .hud-island, .deck, .tune {
   position: relative;
   contain: layout style paint;
   background:
     radial-gradient(rgba(255, 255, 255, .026) 1px, transparent 0) 0 0 / 6px 6px,
-    var(--glass);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+    var(--panel);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
   box-shadow:
     inset 0 1px 0 var(--highlight),
     inset 0 0 0 1px rgba(0, 0, 0, .35),
-    0 18px 48px -12px rgba(0, 0, 0, .68),
-    0 4px 14px rgba(0, 0, 0, .4);
-}
-.tune {
-  background:
-    radial-gradient(rgba(255, 255, 255, .026) 1px, transparent 0) 0 0 / 6px 6px,
-    var(--glass-strong);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+    0 10px 28px -8px rgba(0, 0, 0, .55);
 }
 /* Fine 1px corner brackets on main instrument modules */
 .deck::before, .tune::before {
@@ -201,28 +196,33 @@ html:has(.studio), body:has(.studio) { margin: 0; background: #0c0c0c; }
 }
 .studio select.select:hover:not(:disabled) { border-color: rgba(255, 255, 255, .3); background-color: rgba(18, 18, 18, .9); }
 
-/* Floating Top Bar (two sleek islands with live shader showing between) */
+/* Top Bar */
 .topbar {
-  position: fixed;
-  top: var(--gap);
-  left: var(--gap);
-  right: var(--gap);
-  z-index: 10;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  pointer-events: none;
+  padding: 0 var(--gap);
+  border-bottom: 1px solid var(--line);
+  background:
+    radial-gradient(rgba(255, 255, 255, .024) 1px, transparent 0) 0 0 / 6px 6px,
+    #151515;
+  min-width: 0;
+  z-index: 10;
 }
 .hud-island {
-  pointer-events: auto;
   display: flex;
   align-items: center;
   gap: 6px;
-  height: var(--bar);
-  padding: 0 8px 0 12px;
+  height: auto;
+  padding: 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+  contain: none;
 }
-.topactions { padding: 0 8px; }
+.topactions { padding: 0; }
 .hud-sep { width: 1px; height: 20px; background: var(--line-strong); margin: 0 4px; flex-shrink: 0; }
 .wordmark { display: flex; align-items: center; gap: 9px; text-decoration: none; padding: 4px 2px; }
 .wordmark-text {
@@ -251,35 +251,31 @@ html:has(.studio), body:has(.studio) { margin: 0; background: #0c0c0c; }
   padding: 2px 5px; border-radius: 3px; background: rgba(0, 0, 0, .45); border: 1px solid var(--line);
 }
 
-/* Floating Workspace Overlay */
+/* Structured Workspace Grid */
 .workspace {
-  position: fixed;
-  inset: calc(var(--bar) + var(--gap) * 2) var(--gap) var(--gap) var(--gap);
-  z-index: 8;
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--tune);
   gap: var(--gap);
-  pointer-events: none;
+  padding: var(--gap);
+  min-height: 0;
+  background: var(--void);
   transition: grid-template-columns .22s var(--ease);
 }
 .studio.inspector-hidden .workspace { grid-template-columns: minmax(0, 1fr) 0px; gap: 0; }
-.studio.inspector-hidden .tune { transform: translateX(calc(100% + 24px)); opacity: 0; pointer-events: none; }
+.studio.inspector-hidden .tune { transform: translateX(calc(100% + 24px)); opacity: 0; pointer-events: none; border-width: 0; }
 
 .stage-column {
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: var(--gap);
   min-width: 0;
   min-height: 0;
-  pointer-events: none;
 }
 
-/* Bottom Floating Instrument Deck */
+/* Console Instrument Deck */
 .deck {
-  pointer-events: auto;
   overflow: hidden;
   width: 100%;
-  max-width: 960px;
 }
 
 /* Slim 3px Bayer-dithered live palette edge */
@@ -762,22 +758,15 @@ html:has(.studio), body:has(.studio) { margin: 0; background: #0c0c0c; }
   .roll-log { display: none; }
 }
 @media (max-width: 900px) {
-  .studio { height: auto; min-height: 100dvh; overflow: visible; }
+  .studio { height: auto; min-height: 100dvh; overflow: visible; grid-template-rows: var(--bar) auto; }
   .desktop-only { display: none !important; }
-  .stage { position: relative; inset: auto; height: 56dvh; min-height: 320px; width: 100%; }
-  .topbar { position: fixed; top: 10px; left: 10px; right: 10px; }
+  .topbar { position: sticky; top: 0; }
   .workspace {
-    position: relative; inset: auto; z-index: 2;
-    display: flex; flex-direction: column; gap: 0;
-    pointer-events: auto; background: var(--void);
+    display: flex; flex-direction: column; gap: 8px; padding: 8px;
   }
-  .stage-column { pointer-events: auto; }
-  .deck, .tune {
-    border-radius: 0; border-left: 0; border-right: 0; box-shadow: none;
-    background: var(--panel); backdrop-filter: none; -webkit-backdrop-filter: none;
-  }
+  .stage-column { display: flex; flex-direction: column; gap: 8px; }
+  .stage { height: 46dvh; min-height: 280px; }
   .deck::before, .tune::before { display: none; }
-  .tune { border-top: 1px solid var(--line); }
   .tune-body { overflow: visible; }
   .topnav .count, .topactions .label { display: none; }
   .export-grid { grid-template-columns: minmax(0, 1fr); }

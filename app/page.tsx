@@ -296,13 +296,6 @@ export default function Studio() {
 
   const tabs = ['shape', 'color', 'frame'] as const;
   return <div className={`studio${inspectorOpen ? '' : ' inspector-hidden'}`} style={themeStyle}>
-    <section className="stage" aria-label="Shader preview">
-      <div className="canvas-frame" ref={frame}>
-        {!ready && !error && <div className="canvas-note">Starting the renderer…</div>}
-        {error && <div className="canvas-note"><strong>This study could not render.</strong><p>{error}</p><button className="btn" onClick={() => setBackend('webgl2')}>Try WebGL2</button></div>}
-        {record.phase !== 'idle' && <div className="recording-badge"><i/>Recording {Math.round(record.progress * 100)}%</div>}
-      </div>
-    </section>
     <header className="topbar">
       <div className="hud-island top-left-island">
         {/* A full reload is intentional: it starts a fresh session with a new random study. */}
@@ -325,6 +318,13 @@ export default function Studio() {
     </header>
     <main className="workspace">
       <div className="stage-column">
+        <section className="stage" aria-label="Shader preview">
+          <div className="canvas-frame" ref={frame}>
+            {!ready && !error && <div className="canvas-note">Starting the renderer…</div>}
+            {error && <div className="canvas-note"><strong>This study could not render.</strong><p>{error}</p><button className="btn" onClick={() => setBackend('webgl2')}>Try WebGL2</button></div>}
+            {record.phase !== 'idle' && <div className="recording-badge"><i/>Recording {Math.round(record.progress * 100)}%</div>}
+          </div>
+        </section>
         <div className="deck">
           <PaletteRail colors={recipe.palette} className="stage-rail"/>
           <div className="identity">
